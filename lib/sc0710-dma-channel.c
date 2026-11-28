@@ -1544,7 +1544,11 @@ static struct sc0710_client *sc0710_dma_zc_client(struct sc0710_dma_channel *ch,
  */
 void sc0710_short_desc_reset(struct sc0710_dma_channel *ch)
 {
-	ch->wb_len_word   = -1;
+	/* Which writeback word carries the length is a property of the
+	 * hardware, not of the ring: once learned, keep it across rebuilds.
+	 * Recalibrating after every rebuild let a short landing inside the
+	 * calibration window disable detection for good. */
+	ch->wb_len_word   = ch->wb_len_known ? ch->wb_len_known - 1 : -1;
 	ch->wb_cal_laps   = 0;
 	ch->wb_cal_cand   = 0x3;
 	ch->wb_cal_failed = false;
@@ -1565,11 +1569,19 @@ static u32 sc0710_short_desc_scan(struct sc0710_dma_channel *ch,
 
 	if (ch->wb_len_word < 0) {
 		u32 cand = ch->wb_cal_cand;
+		u32 checked = 0;
 
 		for (j = 0; j < chain->numAllocations && cand; j++) {
 			struct sc0710_dma_descriptor_chain_allocation *dca =
 				&chain->allocations[j];
 			u32 expect = dca->desc->lengthBytes;
+
+			/* Not written this lap (both words zero, e.g. the first
+			 * lap after a ring rebuild): no evidence either way.
+			 * The detection pass below already skips zero reads. */
+			if (*dca->wbm[0] == 0 && *dca->wbm[1] == 0)
+				continue;
+			checked++;
 
 			if ((cand & 0x1) && *dca->wbm[0] != expect)
 				cand &= ~0x1;
@@ -1577,6 +1589,22 @@ static u32 sc0710_short_desc_scan(struct sc0710_dma_channel *ch,
 				cand &= ~0x2;
 		}
 		ch->wb_cal_cand = cand;
+
+		if (!cand && ++ch->wb_cal_tries < 8) {
+			/* A real short inside the calibration window also
+			 * eliminates the true length word. Start over rather
+			 * than giving up on the first spoiled window. */
+			ch->wb_cal_cand = 0x3;
+			ch->wb_cal_laps = 0;
+			printk(KERN_INFO "%s: [ch%d] short-desc detect: calibration "
+				"spoiled (wbm %08x %08x, expected %08x), retrying (%u/8)\n",
+				dev->name, ch->nr,
+				*chain->allocations[0].wbm[0],
+				*chain->allocations[0].wbm[1],
+				chain->allocations[0].desc->lengthBytes,
+				ch->wb_cal_tries);
+			return 0;
+		}
 
 		if (!cand) {
 			/* Neither word tracks the configured length on this
@@ -1593,8 +1621,12 @@ static u32 sc0710_short_desc_scan(struct sc0710_dma_channel *ch,
 			return 0;
 		}
 
+		if (!checked)
+			return 0;
+
 		if (++ch->wb_cal_laps >= SC0710_WB_CAL_LAPS) {
 			ch->wb_len_word = (cand & 0x1) ? 0 : 1;
+			ch->wb_len_known = ch->wb_len_word + 1;
 			printk(KERN_INFO "%s: [ch%d] short-desc detect: writeback word %d "
 				"carries the transferred length (calibrated over %u laps)\n",
 				dev->name, ch->nr, ch->wb_len_word, ch->wb_cal_laps);
