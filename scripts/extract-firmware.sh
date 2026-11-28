@@ -30,9 +30,15 @@
 
 set -e
 
-DRIVER_URL="https://edge.elgato.com/egc/windows/drivers/4K_Pro/Elgato_4KPro_1.1.0.202.exe"
-DRIVER_EXE="Elgato_4KPro_1.1.0.202.exe"
-DRIVER_SHA256="b65fa18fe022b17379a6552a91d11272e3792cf363bc18b96d514db562fd1e71"
+# 1.1.0.204 (DriverVer 08/07/2026) is the newest 4K Pro driver on Elgato's CDN.
+# Its SC0710.FWI.HEX (bitstream built 2024-11-27) replaces the 2023-07-19 one in
+# 1.1.0.202; on 1.1.0.202's firmware the DMA engine completed descriptors short
+# every ~30-90 s at 1440p120, shifting the captured image. Newer installers are
+# named Elgato_4K_Pro_<ver>.exe (was Elgato_4KPro_) and keep the payload under
+# BetaSigned/ (was Final/).
+DRIVER_URL="https://edge.elgato.com/egc/windows/drivers/4K_Pro/Elgato_4K_Pro_1.1.0.204.exe"
+DRIVER_EXE="Elgato_4K_Pro_1.1.0.204.exe"
+DRIVER_SHA256="8ff3dface454cd475d4eedde780a9ec770efe4694b3dd91609408509cbe1fd83"
 CAM_LINK_PRO_DRIVER_URL="https://edge.elgato.com/egc/windows/drivers/cam_link_pro/Cam_Link_Pro_1.1.0.194.6.exe"
 CAM_LINK_PRO_DRIVER_EXE="Cam_Link_Pro_1.1.0.194.6.exe"
 CAM_LINK_PRO_DRIVER_SHA256="2e9087819d36d679e794ae008c6f73c5cb94622803bf7cf8df6084a9a1fbe19c"
@@ -40,6 +46,7 @@ STUDIO_URL="https://edge.elgato.com/egc/windows/estw/1.1.0/Elgato.Studio_1.1.0.1
 STUDIO_MSIX="Elgato.Studio_1.1.0.1714_x64.msix"
 STUDIO_SHA256="cfdefa7529cb35b2f1d2dc7d84cf89a3c15dccba7a442d72a534f3a15e2f185e"
 FOUR_K_PRO_FIRMWARE_FILE="SC0710.FWI.HEX"
+FOUR_K_PRO_FIRMWARE_SHA256="a39bfc95ad3c99d46cd623c2ed4a36ed6edf91fd9ba896f2c5b48b750d2df2f8"
 CAM_LINK_PRO_FIRMWARE_FILE="CAMLINKPRO.FWI.HEX"
 CAM_LINK_PRO_FIRMWARE_SHA256="ef3e792e8072c3a1d8b003ed4a92bcbedba6256719f866f2bfcbeed092f50b22"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -301,9 +308,11 @@ if [[ "$NEED_4K_PRO_FIRMWARE" -eq 1 ]]; then
     SRC_EXE="$(obtain_package "$DRIVER_EXE" "$DRIVER_URL" "$DRIVER_PATH" "~5 MB" "$DRIVER_SHA256")" || exit 1
 
     msg "Extracting firmware from the official Elgato driver..."
-    7z x -y -o"$TMPDIR/4k-pro" "$SRC_EXE" "Final/Game_Capture_4K_Pro/$FOUR_K_PRO_FIRMWARE_FILE" > /dev/null
-    SRC="$TMPDIR/4k-pro/Final/Game_Capture_4K_Pro/$FOUR_K_PRO_FIRMWARE_FILE"
-    [[ -f "$SRC" ]] || { error "$FOUR_K_PRO_FIRMWARE_FILE not found in installer."; exit 1; }
+    # The top folder changes between installer generations (Final/, BetaSigned/).
+    7z x -y -o"$TMPDIR/4k-pro" "$SRC_EXE" "*/Game_Capture_4K_Pro/$FOUR_K_PRO_FIRMWARE_FILE" > /dev/null
+    SRC="$(find "$TMPDIR/4k-pro" -type f -path "*/Game_Capture_4K_Pro/$FOUR_K_PRO_FIRMWARE_FILE" -print -quit)"
+    [[ -n "$SRC" && -f "$SRC" ]] || { error "$FOUR_K_PRO_FIRMWARE_FILE not found in installer."; exit 1; }
+    verify_sha256 "$SRC" "$FOUR_K_PRO_FIRMWARE_SHA256" || exit 1
 
     msg "Installing firmware..."
     install_runtime_firmware "$SRC" "$FOUR_K_PRO_FIRMWARE_FILE"
