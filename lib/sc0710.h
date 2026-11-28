@@ -498,6 +498,8 @@ struct sc0710_dma_channel
 	u32                          wb_cal_laps;   /* laps observed so far */
 	u32                          wb_cal_cand;   /* bitmask of still-viable words */
 	bool                         wb_cal_failed; /* neither word is a length */
+	u8                           wb_len_known;  /* learned word + 1, 0 = never; survives ring rebuilds */
+	u8                           wb_cal_tries;  /* failed calibrations so far; survives ring rebuilds */
 	u64                          short_desc_count;
 	u64                          short_desc_laps;
 	u32                          short_last_expect;
