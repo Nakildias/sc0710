@@ -84,11 +84,12 @@ MODULE_PARM_DESC(hdr_bgr24,
 	"BGR24 while HDR: 0=off, 1=auto(HDR→BGR24 when not tonemapping), 2=force");
 
 /*
- * MK.2 hardware HDR→SDR tonemap (MCU 0x32 sub 0x11).
+ * Onboard HDR→SDR tonemap of the MK.2 and 4K Pro (MCU 0x32 sub 0x11).
  * Matches Windows KS property XET_HDMI_HDR_TO_SDR (722): uint32 on/off.
- * 0=off, 1=auto (HDR-PQ), 2=force. Takes priority over sw_tonemap.
+ * 0=off, 1=auto (HDR-PQ), 2=force, -1=card default (see
+ * sc0710_hw_tonemap_mode()). Takes priority over sw_tonemap.
  */
-int hw_tonemap = 0;
+int hw_tonemap = -1;
 static int sc0710_param_set_hw_tonemap(const char *val,
 				       const struct kernel_param *kp)
 {
@@ -104,7 +105,9 @@ static const struct kernel_param_ops sc0710_hw_tonemap_ops = {
 };
 module_param_cb(hw_tonemap, &sc0710_hw_tonemap_ops, &hw_tonemap, 0644);
 MODULE_PARM_DESC(hw_tonemap,
-	"MK.2 MCU HDR→SDR tonemap: 0=off, 1=auto(HDR-PQ), 2=force (Windows prop 722)");
+	"Onboard (MCU) HDR→SDR tonemap, MK.2 and 4K Pro: 0=off (frames stay PQ), "
+	"1=auto(HDR-PQ), 2=force, -1=card default (4K Pro: auto, MK.2: off). "
+	"Windows prop 722.");
 
 /*
  * Host-side HDR→SDR tonemap on the captured buffer (CPU).

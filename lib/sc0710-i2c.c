@@ -2243,7 +2243,7 @@ int sc0710_i2c_apply_hw_tonemap(struct sc0710_dev *dev, int enable)
 
 	if (!dev)
 		return -EINVAL;
-	if (dev->board != SC0710_BOARD_ELGATEO_4KP60_MK2)
+	if (!sc0710_has_hw_tonemap(dev))
 		return -ENODEV;
 
 	wbuf[0] = 0x11;
@@ -2292,15 +2292,36 @@ bool sc0710_want_10bit(struct sc0710_dev *dev)
 	return sc0710_hdmi_is_hdr(dev);
 }
 
+/* Boards whose MCU has the onboard HDR→SDR map at subaddress 0x11.
+ * The 4K Pro powers up with it enabled (0x11 reads 1): on a PS5 4K60 HDR
+ * signal, neutral white captured at code ~236 with it set and at 167 on all
+ * three channels (PQ) with it cleared, switching back and forth live. */
+bool sc0710_has_hw_tonemap(struct sc0710_dev *dev)
+{
+	return dev && (dev->board == SC0710_BOARD_ELGATEO_4KP60_MK2 ||
+		       dev->board == SC0710_BOARD_ELGATEO_4KP);
+}
+
+/* hw_tonemap with the card default resolved. The 4K Pro defaults to auto:
+ * that is the state the card powers up in, it costs no CPU, and it keeps the
+ * host map off frames the card has already mapped. */
+static int sc0710_hw_tonemap_mode(struct sc0710_dev *dev)
+{
+	if (hw_tonemap >= 0)
+		return hw_tonemap;
+	return dev && dev->board == SC0710_BOARD_ELGATEO_4KP ? 1 : 0;
+}
+
 bool sc0710_want_hw_tonemap(struct sc0710_dev *dev)
 {
 	enum sc0710_eotf_e e;
+	int mode = sc0710_hw_tonemap_mode(dev);
 
-	if (hw_tonemap == 2)
+	if (mode == 2)
 		return true;
-	if (hw_tonemap != 1 || !dev)
+	if (mode != 1 || !dev)
 		return false;
-	if (dev->board != SC0710_BOARD_ELGATEO_4KP60_MK2)
+	if (!sc0710_has_hw_tonemap(dev))
 		return false;
 	/* PQ only — same gate as host tonemap. */
 	e = sc0710_effective_eotf(dev);
@@ -2403,7 +2424,7 @@ void sc0710_sync_hdr_deliver_ex(struct sc0710_dev *dev, bool defer_dma_resync)
 	}
 
 	if (dev->hdr_pipe_hw_tonemap != want_hw) {
-		if (dev->board == SC0710_BOARD_ELGATEO_4KP60_MK2)
+		if (sc0710_has_hw_tonemap(dev))
 			sc0710_i2c_apply_hw_tonemap(dev, want_hw);
 		dev->hdr_pipe_hw_tonemap = want_hw;
 		changed = true;
