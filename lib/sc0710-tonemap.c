@@ -10,6 +10,7 @@
 
 #include <linux/types.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include "sc0710.h"
 #include "sc0710-tonemap-luts.h"
 
@@ -223,7 +224,8 @@ void sc0710_bgr24_sw_tonemap(u8 *bgr, u32 w, u32 h)
 static u8 sc0710_tm_yuyv_map_y(int y, int target, int paper, int gain,
 			       int black, int white, int pq_bias, int oetf)
 {
-	int pq, nits, out, den;
+	int pq, out;
+	u64 nits_q12;
 	u32 l_q16;
 
 	if (y < 16)
@@ -237,13 +239,13 @@ static u8 sc0710_tm_yuyv_map_y(int y, int target, int paper, int gain,
 	else if (pq > 255)
 		pq = 255;
 
-	nits = (int)(sc0710_tm_pq_to_nits_q12[pq] >> 12);
-	den = nits + paper;
-	if (den < 1)
-		den = 1;
+	/* Keep the Q12 fraction: whole nits put everything under 1 nit at
+	 * black and step the shadows in 1-nit bands (PQ code 40 of 255 is
+	 * about 1.1 nits). */
+	nits_q12 = sc0710_tm_pq_to_nits_q12[pq];
 	/* L = 2·T·Y/(Y+paper); T = target/100 → Q16 */
-	l_q16 = (u32)(((u64)2 * target * nits * 65535ull) /
-		      ((u64)100 * den));
+	l_q16 = (u32)div64_u64((u64)2 * target * nits_q12 * 65535ull,
+			       (u64)100 * (nits_q12 + ((u64)paper << 12)));
 	if (l_q16 > 65535)
 		l_q16 = 65535;
 
@@ -286,34 +288,31 @@ void sc0710_yuyv8_sw_tonemap(u8 *yuyv, u32 w, u32 h)
 	int white = sc0710_tm_clamp_int(tm_yuyv_white, 180, 235);
 	int uscale = (chroma * u_pct * 256) / 10000;
 	int vscale = (chroma * v_pct * 256) / 10000;
+	u8 ylut[256], ulut[256], vlut[256];
 
 	if (!yuyv || w < 2 || !h)
 		return;
 	if (black > white)
 		black = white;
 
+	/* Every output byte depends only on its own 8-bit input and the knobs,
+	 * which are fixed for the frame: tabulate once instead of running the
+	 * Reinhard divide per sample (8.3M luma samples in a 4K frame). */
+	for (i = 0; i < 256; i++) {
+		int uo = 128 + ((((int)i - 128) * uscale) >> 8);
+		int vo = 128 + ((((int)i - 128) * vscale) >> 8);
+
+		ylut[i] = sc0710_tm_yuyv_map_y((int)i, target, paper, gain,
+					       black, white, pq_bias, oetf);
+		ulut[i] = (u8)sc0710_tm_clamp_int(uo, 0, 255);
+		vlut[i] = (u8)sc0710_tm_clamp_int(vo, 0, 255);
+	}
+
 	n = (size_t)w * h * 2;
 	for (i = 0; i + 3 < n; i += 4) {
-		int u = yuyv[i + 1];
-		int v = yuyv[i + 3];
-		int uo, vo;
-
-		yuyv[i] = sc0710_tm_yuyv_map_y(yuyv[i], target, paper, gain,
-					       black, white, pq_bias, oetf);
-		yuyv[i + 2] = sc0710_tm_yuyv_map_y(yuyv[i + 2], target, paper,
-						   gain, black, white, pq_bias,
-						   oetf);
-		uo = 128 + (((u - 128) * uscale) >> 8);
-		vo = 128 + (((v - 128) * vscale) >> 8);
-		if (uo < 0)
-			uo = 0;
-		else if (uo > 255)
-			uo = 255;
-		if (vo < 0)
-			vo = 0;
-		else if (vo > 255)
-			vo = 255;
-		yuyv[i + 1] = (u8)uo;
-		yuyv[i + 3] = (u8)vo;
+		yuyv[i]     = ylut[yuyv[i]];
+		yuyv[i + 1] = ulut[yuyv[i + 1]];
+		yuyv[i + 2] = ylut[yuyv[i + 2]];
+		yuyv[i + 3] = vlut[yuyv[i + 3]];
 	}
 }
