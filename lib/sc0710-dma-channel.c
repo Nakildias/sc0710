@@ -1037,7 +1037,9 @@ static void sc0710_dma_dequeue_video(struct sc0710_dma_channel *ch,
 				ch->tear_last_line = -1;
 			}
 
-			ch->tear_validation_frames_left--;
+			/* The streak branch above may already have zeroed it. */
+			if (ch->tear_validation_frames_left > 0)
+				ch->tear_validation_frames_left--;
 		} else {
 			/* Validation needs a contiguous frame buffer and the
 			 * YUYV-only tear detector; disable if unavailable. */
@@ -1700,6 +1702,7 @@ int sc0710_dma_channel_service(struct sc0710_dma_channel *ch)
 	bool sentinel;
 	bool stale_completion;
 	int consumed = 0;
+	u32 svc_start, k;
 	int i;
 
 	mutex_lock(&ch->lock);
@@ -1750,7 +1753,14 @@ int sc0710_dma_channel_service(struct sc0710_dma_channel *ch)
 
 	sentinel = zero_copy && ch->mediatype == CHTYPE_VIDEO;
 
-	for (i = 0; i < ch->numDescriptorChains; i++) {
+	/* Scan in ring order starting at the chain expected to complete next:
+	 * when the thread is running behind and several chains are complete,
+	 * a fixed 0..N scan would deliver a wrapped (newer) chain 0 before
+	 * the older chain N-1. */
+	svc_start = ch->svc_next_chain < ch->numDescriptorChains ?
+		ch->svc_next_chain : 0;
+	for (k = 0; k < ch->numDescriptorChains; k++) {
+		i = (svc_start + k) % ch->numDescriptorChains;
 		chain = &ch->chains[i];
 
 		/* An empty chain (failed or partial allocation) has no last buffer;
@@ -1811,6 +1821,7 @@ int sc0710_dma_channel_service(struct sc0710_dma_channel *ch)
 				continue;
 
 			consumed++;
+			ch->svc_next_chain = (i + 1) % ch->numDescriptorChains;
 
 			/* Before anything clears the writebacks: check this
 			 * lap for a descriptor that transferred short. */
@@ -2257,6 +2268,7 @@ int sc0710_dma_channel_start_prep(struct sc0710_dma_channel *ch)
 	sc_write(ch->dev, 1, ch->register_dma_base + 0x94, 0x00fffe7e);
 
 	ch->dma_completed_descriptor_count_last = 0;
+	ch->svc_next_chain = 0; /* the engine restarts at chain 0 */
 	sc_write(ch->dev, 1, ch->reg_dma_completed_descriptor_count, 0);
 	sc_write(ch->dev, 1, ch->reg_sg_start_h, ch->pt_dma >> 32);
 	sc_write(ch->dev, 1, ch->reg_sg_start_l, ch->pt_dma);

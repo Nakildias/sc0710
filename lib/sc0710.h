@@ -442,6 +442,7 @@ struct sc0710_dma_channel
 	/* DMA related items we need to track. */
 	u32                          sg_total_descriptors;
 	u32                          dma_completed_descriptor_count_last;
+	u32                          svc_next_chain; /* chain expected to complete next (ring order) */
 	unsigned long                dma_last_completion_jiffies;
 
 	/* Statistics */
@@ -832,6 +833,7 @@ int sc0710_i2c_apply_color_deep(struct sc0710_dev *dev);
 enum sc0710_eotf_e sc0710_effective_eotf(struct sc0710_dev *dev);
 bool sc0710_hdmi_is_hdr(struct sc0710_dev *dev);
 bool sc0710_want_10bit(struct sc0710_dev *dev);
+bool sc0710_frames_keep_pq(struct sc0710_dev *dev);
 bool sc0710_want_hw_tonemap(struct sc0710_dev *dev);
 bool sc0710_want_sw_tonemap(struct sc0710_dev *dev);
 bool sc0710_prefer_hdr_bgr24(struct sc0710_dev *dev);
