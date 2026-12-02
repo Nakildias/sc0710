@@ -543,7 +543,8 @@ static int sc0710_proc_state_show(struct seq_file *m, void *v)
 			sc0710_effective_eotf(dev) == EOTF_SDR ? "SDR" : "unknown");
 		seq_printf(m, "  color_deep: prefer=%u active_10bit=%u deliver=%s mode=%s\n",
 			dev->color_deep, dev->active_10bit,
-			(dev->pixfmt && dev->pixfmt->rgb) ? "BGR24" : "YUYV",
+			dev->pixfmt->p010 ? "P010" :
+			(dev->pixfmt->rgb ? "BGR24" : "YUYV"),
 			sc0710_want_hw_tonemap(dev) ? "hw-tonemap" :
 			sc0710_want_sw_tonemap(dev) ? "sw-tonemap" :
 			(sc0710_prefer_hdr_bgr24(dev) ? "passthrough" : "sdr"));

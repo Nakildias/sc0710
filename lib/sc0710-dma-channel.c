@@ -919,7 +919,7 @@ static void sc0710_dma_dequeue_video(struct sc0710_dma_channel *ch,
 	const u8 *woven_frame = NULL;
 	u8 *tm_frame = NULL;
 	/* Host tonemap on both YUYV and BGR24 (preview LUT; no gamut convert). */
-	int want_tm = sc0710_want_sw_tonemap(dev);
+	int want_tm = sc0710_want_sw_tonemap(dev) && !dev->pixfmt->p010;
 	u32 streak_required = dma_resync_tear_streak_required ?
 		dma_resync_tear_streak_required : 1;
 
@@ -1141,6 +1141,14 @@ static void sc0710_dma_dequeue_video(struct sc0710_dma_channel *ch,
 				memcpy(dst, src_frame, buffer_size);
 				vb2_set_plane_payload(&vb_buf->vb.vb2_buf, 0, buffer_size);
 			}
+		} else if (dev->pixfmt->p010) {
+			/* The line regroup needs the whole frame's room. */
+			if (source_framesize > buffer_size ||
+			    sc0710_dma_chain_dq_p010(chain, dst, source_w, source_h) < 0) {
+				spin_unlock_irqrestore(&client->buffer_lock, buf_flags);
+				continue;
+			}
+			vb2_set_plane_payload(&vb_buf->vb.vb2_buf, 0, source_framesize);
 		} else {
 			int len;
 			if (source_framesize > buffer_size) {
@@ -1501,6 +1509,9 @@ static struct sc0710_client *sc0710_dma_zc_client(struct sc0710_dma_channel *ch,
 	if (!zero_copy || ch->mediatype != CHTYPE_VIDEO)
 		return NULL;
 	if (ch->zc_stale_trip)
+		return NULL;
+	/* P010 delivery regroups the wire's lines; it cannot DMA in place. */
+	if (ch->dev->pixfmt->p010)
 		return NULL;
 	/* Host tonemap needs a gather/copy path; never DMA into client buffers. */
 	if (sc0710_want_sw_tonemap(ch->dev))

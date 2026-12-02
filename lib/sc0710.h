@@ -577,7 +577,21 @@ struct sc0710_pixfmt {
 	bool weave_ok;
 	/* The horizontal-tear detector understands this memory layout. */
 	bool tear_ok;
+	/* 10-bit 4:2:0 in 16-bit words (10 bits MSB-aligned). The wire carries,
+	 * for every two picture rows, a luma line, a luma line and an
+	 * interleaved CbCr line; delivery regroups them into P010's Y plane
+	 * followed by its CbCr plane. bpp is 3 (the frame is w*3*h bytes), a
+	 * line is 2 bytes per pixel, and 0xC8 takes the wire line count. */
+	bool p010;
+	/* Only verified on the 4K Pro. */
+	bool only_4kp;
 };
+
+/* Bytes per line of a format at the given width. */
+static inline u32 sc0710_pixfmt_bpl(const struct sc0710_pixfmt *pf, u32 width)
+{
+	return width * (pf->p010 ? 2 : pf->bpp);
+}
 
 extern const struct sc0710_pixfmt sc0710_pixfmts[];
 extern const unsigned int sc0710_pixfmts_count;
@@ -833,7 +847,6 @@ int sc0710_i2c_apply_color_deep(struct sc0710_dev *dev);
 enum sc0710_eotf_e sc0710_effective_eotf(struct sc0710_dev *dev);
 bool sc0710_hdmi_is_hdr(struct sc0710_dev *dev);
 bool sc0710_want_10bit(struct sc0710_dev *dev);
-bool sc0710_frames_keep_pq(struct sc0710_dev *dev);
 bool sc0710_has_hw_tonemap(struct sc0710_dev *dev);
 bool sc0710_want_hw_tonemap(struct sc0710_dev *dev);
 bool sc0710_want_sw_tonemap(struct sc0710_dev *dev);
@@ -945,6 +958,7 @@ const char *sc0710_colorspace_ascii(enum sc0710_colorspace_e val);
 void sc0710_dma_chain_free(struct sc0710_dma_channel *ch, int nr);
 int  sc0710_dma_chain_alloc(struct sc0710_dma_channel *ch, int nr, int transfer_size);
 void sc0710_dma_chain_dump(struct sc0710_dma_channel *ch, struct sc0710_dma_descriptor_chain *chain, int nr);
+int sc0710_dma_chain_dq_p010(struct sc0710_dma_descriptor_chain *chain, u8 *dst, u32 width, u32 height);
 int sc0710_dma_chain_dq_to_ptr(struct sc0710_dma_channel *ch, struct sc0710_dma_descriptor_chain *chain, u8 *dst, int dstlen);
 
 /* -dma-chains.c */

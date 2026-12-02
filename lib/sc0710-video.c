@@ -334,18 +334,36 @@ const struct sc0710_pixfmt sc0710_pixfmts[] = {
 		.bpp         = 3,
 		.pipeline_d0 = 0x4140,
 		.rgb         = true,
+	}, {
+		/* 10-bit 4:2:0. 0xD0 bit 14 clear = 10-bit samples, bit 5 =
+		 * 4:2:0 line groups (the Windows driver's 16-bit-word mode;
+		 * its bit-packed 0x0520 variant is not implemented). */
+		.fourcc      = V4L2_PIX_FMT_P010,
+		.bpp         = 3,
+		.pipeline_d0 = 0x0120,
+		.p010        = true,
+		.only_4kp    = true,
 	},
 };
 
 const unsigned int sc0710_pixfmts_count = ARRAY_SIZE(sc0710_pixfmts);
 
-/* The table row for fourcc, or NULL when unknown. */
-static const struct sc0710_pixfmt *sc0710_pixfmt_find(u32 fourcc)
+/* Whether this board offers the format. */
+static bool sc0710_pixfmt_usable(const struct sc0710_dev *dev,
+	const struct sc0710_pixfmt *pf)
+{
+	return !pf->only_4kp || dev->board == SC0710_BOARD_ELGATEO_4KP;
+}
+
+/* The table row for fourcc, or NULL when unknown or not offered. */
+static const struct sc0710_pixfmt *sc0710_pixfmt_find(const struct sc0710_dev *dev,
+	u32 fourcc)
 {
 	unsigned int i;
 
 	for (i = 0; i < sc0710_pixfmts_count; i++) {
-		if (sc0710_pixfmts[i].fourcc == fourcc)
+		if (sc0710_pixfmts[i].fourcc == fourcc &&
+		    sc0710_pixfmt_usable(dev, &sc0710_pixfmts[i]))
 			return &sc0710_pixfmts[i];
 	}
 	return NULL;
@@ -383,6 +401,21 @@ static void sc0710_fill_colorimetry(struct sc0710_dev *dev,
 	pix->xfer_func = sc0710_get_v4l2_xfer_func(dev);
 	pix->ycbcr_enc = sc0710_get_v4l2_ycbcr_enc(dev);
 	pix->quantization = sc0710_get_v4l2_quantization(dev);
+}
+
+/* Black P010 placeholder: w*h luma words at 64, the rest (CbCr) at 512,
+ * 10 bits MSB-aligned in 16-bit words. */
+static void sc0710_fill_black_p010(u8 *dst, u32 w, u32 h, u32 len)
+{
+	u16 *p = (u16 *)dst;
+	u32 words = len / 2;
+	u32 luma_words = min(w * h, words);
+	u32 n;
+
+	for (n = 0; n < luma_words; n++)
+		p[n] = 64 << 6;
+	for (; n < words; n++)
+		p[n] = 512 << 6;
 }
 
 #define FILL_MODE_COLORBARS 0
@@ -1309,7 +1342,9 @@ static int vidioc_enum_fmt_vid_cap(struct file *file, void *priv, struct v4l2_fm
 		f->pixelformat = V4L2_PIX_FMT_NV12;
 		return 0;
 	}
-	if (f->index >= sc0710_pixfmts_count)
+	/* Board-restricted entries sit at the end of the table. */
+	if (f->index >= sc0710_pixfmts_count ||
+	    !sc0710_pixfmt_usable(ch->dev, &sc0710_pixfmts[f->index]))
 		return -EINVAL;
 	f->pixelformat = sc0710_pixfmts[f->index].fourcc;
 	return 0;
@@ -1334,7 +1369,7 @@ static int vidioc_g_fmt_vid_cap(struct file *file, void *priv, struct v4l2_forma
 	f->fmt.pix.pixelformat = dev->pixfmt->fourcc;
 	f->fmt.pix.field = fmt->interlaced ?
 		V4L2_FIELD_INTERLACED : V4L2_FIELD_NONE;
-	f->fmt.pix.bytesperline = eff_w * sc0710_bpp(dev);
+	f->fmt.pix.bytesperline = sc0710_pixfmt_bpl(dev->pixfmt, eff_w);
 	f->fmt.pix.sizeimage = eff_fs;
 	sc0710_fill_colorimetry(dev, dev->pixfmt, &f->fmt.pix);
 
@@ -1367,7 +1402,7 @@ static int vidioc_try_fmt_vid_cap(struct file *file, void *priv, struct v4l2_for
 	/* Unknown formats clamp to YUYV, as do formats the field weave can't
 	 * produce for an interlaced source. Size for the requested format,
 	 * not the currently active one. */
-	pf = sc0710_pixfmt_find(f->fmt.pix.pixelformat);
+	pf = sc0710_pixfmt_find(dev, f->fmt.pix.pixelformat);
 	if (!pf || (fmt->interlaced && !pf->weave_ok))
 		pf = &sc0710_pixfmts[0];
 
@@ -1376,7 +1411,7 @@ static int vidioc_try_fmt_vid_cap(struct file *file, void *priv, struct v4l2_for
 	f->fmt.pix.pixelformat = pf->fourcc;
 	f->fmt.pix.field = fmt->interlaced ?
 		V4L2_FIELD_INTERLACED : V4L2_FIELD_NONE;
-	f->fmt.pix.bytesperline = eff_w * pf->bpp;
+	f->fmt.pix.bytesperline = sc0710_pixfmt_bpl(pf, eff_w);
 	f->fmt.pix.sizeimage = eff_w * pf->bpp * eff_h;
 	sc0710_fill_colorimetry(dev, pf, &f->fmt.pix);
 
@@ -1436,7 +1471,7 @@ static int vidioc_s_fmt_vid_cap(struct file *file, void *priv, struct v4l2_forma
 	if (dev->board == SC0710_BOARD_ELGATO_CAMLINK_PRO)
 		return 0;
 
-	dev->pixfmt = sc0710_pixfmt_find(f->fmt.pix.pixelformat);
+	dev->pixfmt = sc0710_pixfmt_find(dev, f->fmt.pix.pixelformat);
 	return 0;
 }
 
@@ -1451,7 +1486,7 @@ static int vidioc_enum_framesizes(struct file *file, void *priv, struct v4l2_frm
 	if (dev->board == SC0710_BOARD_ELGATO_CAMLINK_PRO) {
 		if (fsize->pixel_format != V4L2_PIX_FMT_NV12)
 			return -EINVAL;
-	} else if (!sc0710_pixfmt_find(fsize->pixel_format))
+	} else if (!sc0710_pixfmt_find(dev, fsize->pixel_format))
 		return -EINVAL;
 
 	/* Only support the currently detected resolution */
@@ -1486,7 +1521,7 @@ static int vidioc_enum_frameintervals(struct file *file, void *priv, struct v4l2
 	if (dev->board == SC0710_BOARD_ELGATO_CAMLINK_PRO) {
 		if (fival->pixel_format != V4L2_PIX_FMT_NV12)
 			return -EINVAL;
-	} else if (!sc0710_pixfmt_find(fival->pixel_format))
+	} else if (!sc0710_pixfmt_find(dev, fival->pixel_format))
 		return -EINVAL;
 
 	if (fival->index != 0)
@@ -2416,6 +2451,11 @@ static void sc0710_vid_timeout(struct timer_list *t)
 						sc0710_clp_fill_status_hd_nv12(dst, buf_sz, img);
 					vb2_set_plane_payload(&buf->vb.vb2_buf, 0,
 						buf_sz >= fill_fs ? fill_fs : 0);
+				} else if (dev->pixfmt->p010) {
+					if (fill_fs > buf_sz)
+						fill_fs = buf_sz;
+					sc0710_fill_black_p010(dst, fill_w, fill_h, fill_fs);
+					vb2_set_plane_payload(&buf->vb.vb2_buf, 0, fill_fs);
 				} else if (dev->pixfmt->rgb) {
 					/* The pattern renderer and the dims
 					 * fallbacks below are YUYV-only;

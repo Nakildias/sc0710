@@ -2408,8 +2408,9 @@ void sc0710_sync_hdr_deliver_ex(struct sc0710_dev *dev, bool defer_dma_resync)
 	old_pf = dev->pixfmt;
 	want_pf = old_pf;
 	/* Only auto-pick BGR24 for HDR passthrough. Tonemap leaves the
-	 * negotiated format alone so 4:4:4 stays 4:4:4. */
-	if (!streaming && want_bgr)
+	 * negotiated format alone so 4:4:4 stays 4:4:4, and a client that
+	 * chose P010 already has an HDR-capable format. */
+	if (!streaming && want_bgr && !old_pf->p010)
 		want_pf = &sc0710_pixfmts[1]; /* BGR24 */
 
 	if (want_pf != old_pf) {
@@ -2447,7 +2448,8 @@ void sc0710_sync_hdr_deliver_ex(struct sc0710_dev *dev, bool defer_dma_resync)
 	       want_hw ? "hw-tonemap" :
 	       (want_tm ? "sw-tonemap" :
 		(want_bgr ? "passthrough" : "raw")),
-	       (dev->pixfmt && dev->pixfmt->rgb) ? "BGR24" : "YUYV");
+	       dev->pixfmt->p010 ? "P010" :
+	       (dev->pixfmt->rgb ? "BGR24" : "YUYV"));
 
 	if (!defer_dma_resync && streaming && pipe_changed) {
 		printk(KERN_INFO "%s: Pipeline change during capture — full DMA resync\n",

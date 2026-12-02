@@ -60,6 +60,53 @@ int sc0710_dma_chain_dq_to_ptr(struct sc0710_dma_channel *ch, struct sc0710_dma_
 	return len;
 }
 
+/* Copy len bytes from the chain's allocations, continuing at (*idx, *off). */
+static bool sc0710_dma_chain_read(struct sc0710_dma_descriptor_chain *chain,
+	u32 *idx, u32 *off, u8 *dst, u32 len)
+{
+	while (len) {
+		struct sc0710_dma_descriptor_chain_allocation *dca;
+		u32 n;
+
+		if (*idx >= chain->numAllocations)
+			return false;
+		dca = &chain->allocations[*idx];
+		n = min(len, dca->buf_size - *off);
+		memcpy(dst, (u8 *)dca->buf_cpu + *off, n);
+		dst += n;
+		len -= n;
+		*off += n;
+		if (*off == dca->buf_size) {
+			(*idx)++;
+			*off = 0;
+		}
+	}
+	return true;
+}
+
+/* Regroup the wire's 10-bit 4:2:0 line triplets (luma, luma, CbCr per two
+ * picture rows, each line width 16-bit words) into P010: the Y plane, then
+ * the interleaved CbCr plane. dst must hold width * 3 * height bytes.
+ * Returns the bytes written, or < 0 when the chain is short. */
+int sc0710_dma_chain_dq_p010(struct sc0710_dma_descriptor_chain *chain,
+	u8 *dst, u32 width, u32 height)
+{
+	u32 line = width * 2;
+	u8 *y = dst;
+	u8 *uv = dst + (size_t)line * height;
+	u32 idx = 0, off = 0;
+	u32 g;
+
+	for (g = 0; g < height / 2; g++) {
+		if (!sc0710_dma_chain_read(chain, &idx, &off, y, 2 * line) ||
+		    !sc0710_dma_chain_read(chain, &idx, &off, uv, line))
+			return -EOVERFLOW;
+		y += 2 * line;
+		uv += line;
+	}
+	return width * 3 * height;
+}
+
 void sc0710_dma_chain_dump(struct sc0710_dma_channel *ch, struct sc0710_dma_descriptor_chain *chain, int nr)
 {
 	struct sc0710_dma_descriptor_chain_allocation *dca = &chain->allocations[0];
