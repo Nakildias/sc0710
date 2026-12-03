@@ -361,11 +361,13 @@ module_param(clp_wbm_debug, uint, 0644);
 MODULE_PARM_DESC(clp_wbm_debug,
 	"Cam Link Pro conveyor: log the next N raw writeback pairs");
 
-/* Every chunk ends in 8 fixed pad bytes (0xff native, 0x00 on the 1920-wide
- * selector); a dirty pad means bytes went missing inside the chunk. */
+/* Every chunk ends in 8 fixed pad bytes (0xff on the native-width selector,
+ * 0x00 on the 1920-wide one); a dirty pad means bytes went missing inside
+ * the chunk. */
 static bool sc0710_clp_pad_bad(const u8 *pad, u32 source_width)
 {
-	u8 expected = source_width == SC0710_CLP_SRC_WIDTH ? 0xff : 0x00;
+	u8 expected = source_width == SC0710_CLP_SRC_WIDTH ||
+		      source_width == SC0710_CLP_QHD_WIDTH ? 0xff : 0x00;
 	u32 x;
 
 	for (x = 0; x < 8; x++)
@@ -525,12 +527,31 @@ static void sc0710_clp_deliver_picture(struct sc0710_dma_channel *ch, u8 input)
 	const u8 *pic;
 	u8 *yd;
 	u8 *uvd;
+	u32 width = READ_ONCE(status->width);
+	u32 height = READ_ONCE(status->height);
+	bool qhd = sc0710_clp_qhd(width, height);
 	u32 output_width, output_height, output_size;
 	u32 source_height, source_uv_height;
 	u32 i;
 
-	if (READ_ONCE(status->width) >= SC0710_CLP_WIDTH &&
-	    READ_ONCE(status->height) >= SC0710_CLP_HEIGHT) {
+	/* A QHD conveyor only exists while the input is QHD; drop the tail of
+	 * a picture left over from a mode change. */
+	if (cv->source_width == SC0710_CLP_QHD_WIDTH && !qhd) {
+		cv->lines_placed[input] = 0;
+		return;
+	}
+
+	if (qhd) {
+		output_width = SC0710_CLP_QHD_WIDTH;
+		output_height = SC0710_CLP_QHD_HEIGHT;
+		output_size = SC0710_CLP_QHD_SIZEIMAGE;
+		source_height = SC0710_CLP_QHD_HEIGHT;
+		if (cv->source_width < output_width) {
+			cv->lines_placed[input] = 0;
+			return;
+		}
+	} else if (width >= SC0710_CLP_WIDTH &&
+		   height >= SC0710_CLP_HEIGHT) {
 		output_width = SC0710_CLP_WIDTH;
 		output_height = SC0710_CLP_HEIGHT;
 		output_size = SC0710_CLP_SIZEIMAGE;
@@ -564,7 +585,7 @@ static void sc0710_clp_deliver_picture(struct sc0710_dma_channel *ch, u8 input)
 	uvd = cv->out[input] + output_width * output_height;
 
 	for (i = 0; i < source_height; i++) {
-		if (cv->source_width == output_width)
+		if (qhd || cv->source_width == output_width)
 			memcpy(yd, ysrc, output_width);
 		else if (cv->source_width < output_width)
 			sc0710_clp_upscale_y_line(ysrc, yd);
@@ -574,7 +595,7 @@ static void sc0710_clp_deliver_picture(struct sc0710_dma_channel *ch, u8 input)
 		yd += output_width;
 	}
 	for (i = 0; i < source_uv_height; i++) {
-		if (cv->source_width == output_width)
+		if (qhd || cv->source_width == output_width)
 			memcpy(uvd, uvsrc, output_width);
 		else if (cv->source_width < output_width)
 			sc0710_clp_upscale_uv_line(uvsrc, uvd);
@@ -591,13 +612,27 @@ deliver:
 	cv->last_picture_jiffies[input] = jiffies;
 	sc0710_clp_broadcast_frame(ch, input, pic,
 		output_width, output_height, output_size);
-	sc0710_clp_deliver_alt_size(ch, input, pic, output_width, output_height);
+	if (!qhd)
+		sc0710_clp_deliver_alt_size(ch, input, pic,
+					    output_width, output_height);
 	/* One sequence number per picture, whichever sizes it went out at. */
 	ch->frame_sequence++;
 }
 
-/* Validate one complete chunk and place its 1920- or 3840-byte payload by
- * line number. */
+/* The Cam Link Pro line header carries a luma/chroma tag in bytes 6-7.
+ * 0x4f/0x6f are the 4K and legacy NV12 tags; 1440p NV12 has its own pair. */
+static bool sc0710_clp_format_valid(const struct sc0710_clp_conveyor *cv,
+				    const u8 *header)
+{
+	if (cv->source_width == SC0710_CLP_QHD_WIDTH)
+		return header[6] == 0x00 &&
+		       (header[7] == 0x4a || header[7] == 0x6a);
+	return header[6] == 0x00 &&
+	       (header[7] == 0x4f || header[7] == 0x6f);
+}
+
+/* Validate one complete chunk and place its 1920-, 2560- or 3840-byte
+ * payload by line number. */
 static void sc0710_clp_process_chunk(struct sc0710_dma_channel *ch)
 {
 	struct sc0710_clp_conveyor *cv = &ch->cv;
@@ -605,9 +640,12 @@ static void sc0710_clp_process_chunk(struct sc0710_dma_channel *ch)
 	u32 field = c[4] | (c[5] << 8);
 	u32 line = field >> 3;
 	u8 input = field & 3;
+	u32 height = READ_ONCE(ch->dev->clp_input[input].height);
+	u32 width = READ_ONCE(ch->dev->clp_input[input].width);
+	u32 source_height;
 
 	if (c[0] != 0xff || c[1] != 0xff || c[2] != 0xff || c[3] != 0x00 ||
-	    c[6] != 0x00 || (c[7] != 0x4f && c[7] != 0x6f) ||
+	    !sc0710_clp_format_valid(cv, c) ||
 	    (field & 4) || line == 0) {
 		/* Chunk grid lost (bytes dropped inside a chunk): rescan. */
 		cv->synced = false;
@@ -619,11 +657,15 @@ static void sc0710_clp_process_chunk(struct sc0710_dma_channel *ch)
 		cv->pad_errors++;
 	cv->chunks[input]++;
 
-	if (c[7] == 0x4f) {
-		u32 source_height = READ_ONCE(ch->dev->clp_input[input].height) >=
-			SC0710_CLP_HEIGHT ? SC0710_CLP_HEIGHT : SC0710_CLP_HD_HEIGHT;
+	if (height >= SC0710_CLP_HEIGHT)
+		source_height = SC0710_CLP_HEIGHT;
+	else if (sc0710_clp_qhd(width, height))
+		source_height = SC0710_CLP_QHD_HEIGHT;
+	else
+		source_height = SC0710_CLP_HD_HEIGHT;
 
-		if (line > SC0710_CLP_SRC_HEIGHT)
+	if (c[7] == 0x4f || c[7] == 0x4a) {
+		if (line > source_height)
 			return;
 		/* A new picture begins at luma line 1; the threshold keeps a
 		 * duplicated/reordered header from splitting a picture. */
@@ -639,8 +681,7 @@ static void sc0710_clp_process_chunk(struct sc0710_dma_channel *ch)
 		 * with (1, 3, 5, ... 2159): UV row = (line + 1) / 2. */
 		u32 uvline = (line + 1) >> 1;
 
-		if (line > SC0710_CLP_SRC_HEIGHT ||
-		    uvline > SC0710_CLP_SRC_UV_HEIGHT)
+		if (line > source_height || uvline > source_height / 2)
 			return;
 		memcpy(cv->frame[input] +
 			(size_t)cv->source_width * SC0710_CLP_SRC_HEIGHT +
@@ -669,8 +710,7 @@ static void sc0710_clp_framer_append(struct sc0710_dma_channel *ch,
 			for (i = 0; i + 8 <= len; i++) {
 				if (src[i] == 0xff && src[i + 1] == 0xff &&
 				    src[i + 2] == 0xff && src[i + 3] == 0x00 &&
-				    src[i + 6] == 0x00 &&
-				    (src[i + 7] == 0x4f || src[i + 7] == 0x6f)) {
+				    sc0710_clp_format_valid(cv, src + i)) {
 					cv->synced = true;
 					break;
 				}

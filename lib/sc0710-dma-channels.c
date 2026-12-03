@@ -98,11 +98,12 @@ void sc0710_program_pipeline_regs(struct sc0710_dev *dev)
 	u32 d0 = dev->pixfmt->pipeline_d0;
 
 	/* Cam Link Pro: bit 0x80 bypasses the FPGA's horizontal half-scaler.
-	 * It changes the wire payload from 1920 to native 3840 bytes per line.
-	 * Keep the old selector for smaller inputs, whose native layout has not
-	 * been mapped. */
+	 * It changes the wire payload from 1920 to the input's native width
+	 * (3840 for 4K, 2560 for QHD on the conveyor path). Keep the old
+	 * selector for smaller inputs, whose native layout has not been
+	 * mapped. */
 	if (dev->board == SC0710_BOARD_ELGATO_CAMLINK_PRO)
-		d0 = sc0710_clp_native_4k(dev) ? 0x4180 : 0x4100;
+		d0 = sc0710_clp_native_payload(dev) ? 0x4180 : 0x4100;
 
 	sc_write(dev, 0, BAR0_00C8, c8);
 
