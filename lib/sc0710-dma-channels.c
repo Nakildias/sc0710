@@ -86,11 +86,25 @@ void sc0710_dma_channels_stop(struct sc0710_dev *dev)
 	}
 }
 
+/* How long the FPGA needs after a new capture format before its output is
+ * stable. Measured on the 4K Pro (4K60 source, alternating YUYV/BGR24
+ * starts): with no wait 1 start in 5 was misaligned, 100-200 ms still left
+ * 2 in 48, 300 ms none in 80. */
+#define SC0710_PIPELINE_SETTLE_MS 300
+
 /* Program the FPGA pipeline registers (height, scaler). GO (D0 bit 0) is NOT
  * set here: the vendor driver sets it only after the XDMA engines are running
  * (GO-last on every traced vendor-driver session start), so the caller does it.
  * This is the single authoritative place for the register sequence.
  * Called from both normal stream start and DMA resync paths.
+ *
+ * May sleep: a changed format is followed by a settle. For up to ~250 ms
+ * after 0xD0 selects a different format the FPGA restarts its output once -
+ * the stream pauses for about 80 ms and resumes with a truncated frame. The
+ * XDMA engine ends a descriptor at each frame's end-of-packet, so a frame
+ * that ends early leaves every later frame starting mid-chain: the picture
+ * is delivered shifted, wrapped and (BGR24) hue-rotated until the next
+ * restart. Starting the engines only after the restart has passed avoids it.
  */
 void sc0710_program_pipeline_regs(struct sc0710_dev *dev)
 {
@@ -127,6 +141,13 @@ void sc0710_program_pipeline_regs(struct sc0710_dev *dev)
 
 	if (dev->board == SC0710_BOARD_ELGATEO_4KP)
 		sc_write(dev, 0, 0xEC, 0x00000001);
+
+	/* The Cam Link Pro frames its stream in software and is left alone. */
+	if (dev->board != SC0710_BOARD_ELGATO_CAMLINK_PRO &&
+	    (dev->pipeline_last_d0 != d0 || dev->pipeline_last_c8 != c8))
+		msleep(SC0710_PIPELINE_SETTLE_MS);
+	dev->pipeline_last_d0 = d0;
+	dev->pipeline_last_c8 = c8;
 }
 
 int sc0710_dma_channels_start(struct sc0710_dev *dev)

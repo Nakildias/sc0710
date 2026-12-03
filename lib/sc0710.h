@@ -713,6 +713,11 @@ struct sc0710_dev {
 	u8                         hdr_pipe_bgr24;
 	u8                         hdr_pipe_tonemap;
 	u8                         hdr_pipe_hw_tonemap;
+
+	/* 0xD0 format / 0xC8 line count last given to the FPGA; a change
+	 * needs SC0710_PIPELINE_SETTLE_MS before the stream is started. */
+	u32                        pipeline_last_d0;
+	u32                        pipeline_last_c8;
 	u32                        cable_connected; /* 5V sense: cable physically present */
 	u32                        unlocked_no_timing_count; /* Consecutive polls with no lock and no timing */
 	u32                        lock_dropout_count;       /* 4K Pro: consecutive polls with no lock while previously locked */
