@@ -213,24 +213,39 @@ Same command as above. It checks the module, DKMS, CLI, systemd units, config fi
 * **Video formats** — 4K60, 1440p144, 1080p240. **EDID Source control (Internal/Display/Merged) on both cards** via the `EDID Source` V4L2 control (`v4l2-ctl --set-ctrl=edid_source=N`). **Custom EDID read/write on both cards** via `VIDIOC_G_EDID`/`VIDIOC_S_EDID` — the 4K Pro through its EEPROM (`edid=` boot param, profiles from `scripts/extract-firmware.sh`), the MK.2 through its MCU (runtime only). The graphical **EDID Config app** (`sc0710-cli --edid-config`) manages this for both cards and can fetch Elgato's official EDID profiles
 * **Mode-switch stability** — DMA resync, restart validation, and watchdog recovery during resolution/refresh changes; apps are told to renegotiate via `V4L2_EVENT_SOURCE_CHANGE`
 * **Timing controls** — runtime modes (`merge`, `procedural-only`, `static-only`) via CLI
-* **HDR (MK.2)** — host PQ→SDR tonemap on **YUYV and BGR24**, MCU **hardware tonemap** via `hw_tonemap` / MCU `0x11`, or native BGR24 HDR passthrough with BT.2020/PQ tags
+* **HDR (MK.2 and 4K Pro)** — MCU **hardware tonemap** via `hw_tonemap` / MCU `0x11`, host PQ→SDR tonemap on **YUYV and BGR24**, native BGR24 HDR passthrough with BT.2020/PQ tags, or **10-bit `P010`** (4K Pro)
 * **Driver manager GUI** — `sc0710-cli --gui` (load/unload/restart, toggles, EDID/HDR config launchers, dump + HDR tests)
 * **Debug dumps** — `sc0710-cli --dump` collects distro, kernel, `lspci`, driver version, and service state for issue reports
 
 ### Pixel formats
 
-The 4K60 Pro MK.2 and 4K Pro offer two capture formats. Pick one per app over V4L2, with no reload:
+The 4K60 Pro MK.2 and 4K Pro offer two capture formats, and the 4K Pro a third. Pick one per app over V4L2, with no reload:
 
 * **`YUYV` (default)** — packed 4:2:2, 2 bytes/pixel. Lowest bandwidth, always available.
 * **`BGR24`** — native **4:4:4**, 3 bytes/pixel: the card's full-chroma mode (Elgato markets
   it "RGB24 8-bit 4:4:4"; the bytes are BGR-ordered). ~50 % more PCIe/RAM bandwidth than
   YUYV, so it is opt-in. Reported as **full-range sRGB** for SDR, or **BT.2020 / PQ** when
   HDMI is HDR and host tonemap is off.
+* **`P010`** (4K Pro only) — **10-bit 4:2:0**, 3 bytes/pixel (16-bit words, 10 bits
+  MSB-aligned; Y plane then interleaved CbCr). The format for HDR capture: with
+  `hw_tonemap=0` it carries the source's PQ signal, tagged BT.2020 / SMPTE 2084 / limited
+  range. Never host-tonemapped. Progressive sources only.
 
 ```bash
-v4l2-ctl -d /dev/video0 --list-formats                     # YUYV + BGR3
+v4l2-ctl -d /dev/video0 --list-formats                     # YUYV + BGR3 (+ P010 on the 4K Pro)
 v4l2-ctl -d /dev/video0 --set-fmt-video=pixelformat=BGR3   # select 4:4:4
 # OBS / ffmpeg pick it via the normal format menu / -pixel_format bgr24
+```
+
+ffmpeg's V4L2 input does not know `P010` yet (it falls back to YUYV without saying so), so
+ffmpeg-based apps cannot open it directly. `v4l2-ctl` can feed mpv through a pipe:
+
+```bash
+echo 0 | sudo tee /sys/module/sc0710/parameters/hw_tonemap /sys/module/sc0710/parameters/sw_tonemap
+v4l2-ctl -d /dev/video0 --set-fmt-video=pixelformat=P010 --stream-mmap=4 --stream-to=- | \
+  mpv - --demuxer=rawvideo --demuxer-rawvideo-w=3840 --demuxer-rawvideo-h=2160 \
+    --demuxer-rawvideo-mp-format=p010 --demuxer-rawvideo-fps=60 --untimed \
+    --vf=format:colormatrix=bt.2020-ncl:primaries=bt.2020:gamma=pq:colorlevels=limited
 ```
 
 The Cam Link Pro exposes one video node per HDMI port and one ALSA card with a stereo capture
@@ -244,10 +259,16 @@ not implemented for that card.
 `clp_demux=0` (module parameter, read at load) selects the earlier conveyor capture path
 instead: `NV12` on every port, scaled to a shared delivery size, with one ALSA card per input.
 
-On **MK.2**, HDR mode can also auto-select the format while idle:
+Both cards have an onboard HDR→SDR tonemap in the MCU, switched by `hw_tonemap`
+(`0` off, `1` auto while HDMI is HDR-PQ, `2` force, `-1` card default). The **4K Pro** powers
+up with it enabled, so its default is auto: frames are already SDR, tagged as such, and the
+host tonemap stays off them. Set `hw_tonemap=0` to capture the PQ signal itself. The **MK.2**
+default is off.
+
+With the onboard tonemap off, HDR mode can also auto-select the format while idle:
 
 * **`sw_tonemap=1` (default)** + HDMI HDR-PQ → host PQ→SDR preview: **BGR24** luminance-preserving RGB (preferred); **YUYV** limited-range Y LUT + mild chroma pull. SDR tags.
-* **`sw_tonemap=0`** + **`hdr_bgr24=1` (default)** + HDMI HDR → prefer **BGR24**, BT.2020/PQ tags (no P010)
+* **`sw_tonemap=0`** + **`hdr_bgr24=1` (default)** + HDMI HDR → prefer **BGR24**, BT.2020/PQ tags (a `P010` selection is left alone)
 * SDR → leave format alone / YUYV default; no tonemap
 
 Use `sc0710-cli --gui` for the manager, `--hdr-config` (`-hc`) for tonemap presets, or `--hdr-toggle` to cycle modes.
@@ -368,7 +389,7 @@ For GitHub issues, attach output from `sc0710-cli --dump`.
 ## Known limitations / roadmap
 
 * **4K60 DMA tearing** — horizontal tears or frame shifts at 4K60 (~995 MB/s) under heavy load; **under active investigation**
-* **10-bit planar formats** — P010/P016 not implemented; HDR passthrough uses native **BGR24** 4:4:4 instead
+* **10-bit formats** — `P010` on the 4K Pro only (untested on the MK.2); the bit-packed 10-bit mode the Windows driver uses to save bandwidth and 4:2:2 `P210` are not implemented
 * **Cam Link Pro source modes**: 3840x2160 and 1920x1080 sources are tested (4K30 and 1080p60, live together); other resolutions and HDR metadata are not handled yet.
 * **Cam Link Pro EDID control**: per-input EDID routing is not mapped yet, so the Cam Link Pro nodes do not expose the EDID controls available on the 4K60 Pro MK.2 and 4K Pro.
 
