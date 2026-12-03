@@ -332,7 +332,7 @@ struct sc0710_clp_conveyor
 	 * 1920-wide fallback is horizontally interpolated. Losing bytes costs
 	 * exactly the lines they carried. Sync recovery is a header scan. */
 	u8         *frame[SC0710_CLP_INPUTS]; /* per-input source Y then UV */
-	u8         *out[SC0710_CLP_INPUTS];   /* per-input delivered 4K NV12 */
+	u8         *out[SC0710_CLP_INPUTS];   /* per-input delivered NV12 (4K/QHD) */
 	u8         *alt[SC0710_CLP_INPUTS];   /* same picture at the other size,
 						 * for clients that have not
 						 * renegotiated; lazily allocated */

@@ -244,7 +244,8 @@ modes, BGR24 and multiview are not implemented for that card.
 `clp_demux=0` (module parameter, read at load) selects the earlier conveyor capture path
 instead: `NV12` on every port, native 3840x2160 and 2560x1440 delivery with the rest scaled
 to a shared size, and one ALSA card per input. Native 2560x1440 delivery requires this path;
-the demux path (`clp_demux=1`, the default) has no QHD framing.
+the demux path (`clp_demux=1`, the default) has no QHD framing. Mixed inputs are not supported
+on this path: a QHD source should be the only active input of the card.
 
 On **MK.2**, HDR mode can also auto-select the format while idle:
 
