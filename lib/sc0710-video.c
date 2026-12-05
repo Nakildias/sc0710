@@ -681,8 +681,10 @@ static void sc0710_get_effective_size(struct sc0710_dev *dev,
 	u32 *framesize)
 {
 	/* Cam Link Pro keeps normal inputs at the Windows driver's practical
-	 * 1920x1080 capture shape. A genuine 4K input gets native 3840x2160.
-	 * Everything userspace negotiates funnels through this helper. */
+	 * 1920x1080 capture shape. A genuine 4K input gets native 3840x2160;
+	 * a QHD input gets native 2560x1440 on the conveyor path only (the
+	 * demux path has no QHD framing). Everything userspace negotiates
+	 * funnels through this helper. */
 	if (dev->board == SC0710_BOARD_ELGATO_CAMLINK_PRO) {
 		if (input < SC0710_CLP_INPUTS &&
 		    READ_ONCE(dev->clp_input[input].width) >= SC0710_CLP_WIDTH &&
@@ -690,6 +692,12 @@ static void sc0710_get_effective_size(struct sc0710_dev *dev,
 			*width = SC0710_CLP_WIDTH;
 			*height = SC0710_CLP_HEIGHT;
 			*framesize = SC0710_CLP_SIZEIMAGE;
+		} else if (input < SC0710_CLP_INPUTS && !sc0710_clp_demux(dev) &&
+			   sc0710_clp_qhd(READ_ONCE(dev->clp_input[input].width),
+					  READ_ONCE(dev->clp_input[input].height))) {
+			*width = SC0710_CLP_QHD_WIDTH;
+			*height = SC0710_CLP_QHD_HEIGHT;
+			*framesize = SC0710_CLP_QHD_SIZEIMAGE;
 		} else {
 			*width = SC0710_CLP_HD_WIDTH;
 			*height = SC0710_CLP_HD_HEIGHT;
@@ -2409,8 +2417,14 @@ static void sc0710_vid_timeout(struct timer_list *t)
 
 					if (fill_w == SC0710_CLP_WIDTH)
 						sc0710_clp_fill_status_nv12(dst, buf_sz, img);
-					else
+					else if (fill_w == SC0710_CLP_HD_WIDTH)
 						sc0710_clp_fill_status_hd_nv12(dst, buf_sz, img);
+					else if (buf_sz >= fill_fs) {
+						size_t luma = (size_t)fill_w * fill_h;
+
+						memset(dst, 0x10, luma);
+						memset(dst + luma, 0x80, fill_fs - luma);
+					}
 					vb2_set_plane_payload(&buf->vb.vb2_buf, 0,
 						buf_sz >= fill_fs ? fill_fs : 0);
 				} else if (dev->pixfmt->rgb) {

@@ -237,12 +237,15 @@ The Cam Link Pro exposes one video node per HDMI port and one ALSA card with a s
 PCM per port (PCM 0-3 = HDMI 1-4). The card streams all four inputs through one DMA channel
 at all times; the driver demuxes it in software (`lib/sc0710-4port.c`), so each node follows
 its own source: 3840x2160 sources are delivered as `NV12`, 1920x1080 sources as `YUYV`, each
-at the source's frame rate. Each node reports its input through `VIDIOC_QUERY_DV_TIMINGS`, and
-a mode change raises `V4L2_EVENT_SOURCE_CHANGE`. Other source modes, BGR24 and multiview are
-not implemented for that card.
+at the source's frame rate. Each node reports its input through
+`VIDIOC_QUERY_DV_TIMINGS`, and a mode change raises `V4L2_EVENT_SOURCE_CHANGE`. Other source
+modes, BGR24 and multiview are not implemented for that card.
 
 `clp_demux=0` (module parameter, read at load) selects the earlier conveyor capture path
-instead: `NV12` on every port, scaled to a shared delivery size, with one ALSA card per input.
+instead: `NV12` on every port, native 3840x2160 and 2560x1440 delivery with the rest scaled
+to a shared size, and one ALSA card per input. Native 2560x1440 delivery requires this path;
+the demux path (`clp_demux=1`, the default) has no QHD framing. Mixed inputs are not supported
+on this path: a QHD source should be the only active input of the card.
 
 On **MK.2**, HDR mode can also auto-select the format while idle:
 

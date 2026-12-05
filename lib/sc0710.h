@@ -323,20 +323,21 @@ struct sc0710_clp_conveyor
 	u64         stream_bytes;   /* payload bytes consumed since engine start */
 
 	/* Header framer. Each chunk is
-	 * [8-byte header][1920 or 3840 pixel bytes][8-byte pad], the header being
-	 * ff ff ff 00, a little-endian line counter << 3, 00, and a type tag
-	 * (0x4f = luma, 0x6f = chroma). Line counters run 1..2160 (luma) /
-	 * 1..1080 (chroma) and restart at every picture, so the stream is
-	 * self-describing. Native 4K is delivered directly; the old 1920-wide
-	 * fallback is horizontally interpolated. Losing bytes costs exactly the
-	 * lines they carried. Sync recovery is a header scan. */
+	 * [8-byte header][1920, 2560 or 3840 pixel bytes][8-byte pad], the
+	 * header being ff ff ff 00, a little-endian line counter << 3, 00, and
+	 * a type tag (0x4f = luma, 0x6f = chroma; the 2560 stream uses
+	 * 0x4a/0x6a). Line counters run 1..height (luma) / 1..height/2
+	 * (chroma) and restart at every picture, so the stream is
+	 * self-describing. Native 4K and QHD are delivered directly; the old
+	 * 1920-wide fallback is horizontally interpolated. Losing bytes costs
+	 * exactly the lines they carried. Sync recovery is a header scan. */
 	u8         *frame[SC0710_CLP_INPUTS]; /* per-input source Y then UV */
-	u8         *out[SC0710_CLP_INPUTS];   /* per-input delivered 4K NV12 */
+	u8         *out[SC0710_CLP_INPUTS];   /* per-input delivered NV12 (4K/QHD) */
 	u8         *alt[SC0710_CLP_INPUTS];   /* same picture at the other size,
 						 * for clients that have not
 						 * renegotiated; lazily allocated */
 	u8          chunk[SC0710_CLP_CHUNK]; /* chunk spanning segments */
-	u32         source_width;   /* 3840 native or 1920 fallback */
+	u32         source_width;   /* 3840 native, 2560 QHD or 1920 fallback */
 	u32         chunk_size;     /* source_width + header + fixed pad */
 	u32         chunk_fill;
 	bool        synced;         /* chunk grid locked to the stream */
@@ -773,14 +774,39 @@ static inline bool sc0710_clp_native_4k(const struct sc0710_dev *dev)
 	       dev->height >= SC0710_CLP_HEIGHT;
 }
 
+/* Native 2560x1440 (QHD) input (conveyor path): same native-payload selector
+ * as 4K, but the wire rows are 2560 bytes and the stream uses its own
+ * luma/chroma tags. */
+#define SC0710_CLP_QHD_WIDTH     2560
+#define SC0710_CLP_QHD_HEIGHT    1440
+#define SC0710_CLP_QHD_SIZEIMAGE (SC0710_CLP_QHD_WIDTH * \
+				  SC0710_CLP_QHD_HEIGHT * 3 / 2)
+
+static inline bool sc0710_clp_qhd(u32 width, u32 height)
+{
+	return width == SC0710_CLP_QHD_WIDTH && height == SC0710_CLP_QHD_HEIGHT;
+}
+
+/* QHD native payload exists only on the conveyor path: the default demux
+ * path frames fixed 3856-byte lines and must not see 2560-byte rows. */
+static inline bool sc0710_clp_native_payload(const struct sc0710_dev *dev)
+{
+	return sc0710_clp_native_4k(dev) ||
+	       (!sc0710_clp_demux(dev) && sc0710_clp_qhd(dev->width, dev->height));
+}
+
 static inline u32 sc0710_clp_source_width(const struct sc0710_dev *dev)
 {
+	if (sc0710_clp_qhd(dev->width, dev->height))
+		return SC0710_CLP_QHD_WIDTH;
 	return sc0710_clp_native_4k(dev) ? SC0710_CLP_SRC_WIDTH :
 		SC0710_CLP_LEGACY_WIDTH;
 }
 
 static inline u32 sc0710_clp_chunk_size(const struct sc0710_dev *dev)
 {
+	if (sc0710_clp_qhd(dev->width, dev->height))
+		return SC0710_CLP_QHD_WIDTH + SC0710_CLP_HDR + 8;
 	return sc0710_clp_native_4k(dev) ? SC0710_CLP_CHUNK :
 		SC0710_CLP_LEGACY_CHUNK;
 }
