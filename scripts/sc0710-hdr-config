@@ -39,10 +39,11 @@ PERSIST_FILE = "/etc/modprobe.d/sc0710-hdr.conf"
 # name -> (label, choices as [(value, text), ...], help)
 PARAMS = [
     ("hw_tonemap", "HW tonemap (MCU)", [
+        (-1, "Card default — 4K Pro: auto, MK.2: off"),
         (0, "Off — leave MCU tonemap disabled"),
         (1, "Auto — MCU tonemap while HDMI HDR-PQ"),
         (2, "Force — MCU tonemap always"),
-    ], "MK.2 onboard HDR→SDR (Windows KS prop 722 → MCU 0x32 sub 0x11). "
+    ], "MK.2 / 4K Pro onboard HDR→SDR (Windows KS prop 722 → MCU 0x32 sub 0x11). "
        "No CPU cost. Takes priority over SW tonemap."),
     ("hdr_bgr24", "BGR24 while HDR", [
         (0, "Off — leave format alone / YUYV default"),

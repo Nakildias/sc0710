@@ -294,7 +294,9 @@ int sc0710_audio_deliver_samples(struct sc0710_dev *dev,
 		return -1;
 
 	substream = chip->substream;
-	if (!substream)
+	/* Only a triggered stream takes samples: before START (and across
+	 * hw_params/hw_free) the buffer is being set up or torn down. */
+	if (!substream || !chip->running)
 		return 0;
 
 	runtime = substream->runtime;
@@ -394,34 +396,49 @@ static int snd_sc0710_hw_capture_params(struct snd_pcm_substream *substream,
 	struct sc0710_audio_dev *chip = snd_pcm_substream_chip(substream);
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct sc0710_dev *dev = chip->dev;
+	struct sc0710_dma_channel *ch = &dev->channel[1];
 	int size;
+	int ret = 0;
 
 	size = params_buffer_bytes(hw_params);
 	dprintk(1, "%s() buffer_bytes %d\n", __func__, size);
 
-	if (runtime->dma_area) {
-		if (runtime->dma_bytes > size)
-			return 0;
+	/* ch->lock: the DMA service and the silence worker write into
+	 * dma_area under it, so the buffer must not be swapped under them. */
+	mutex_lock(&ch->lock);
+	if (runtime->dma_area && runtime->dma_bytes < size) {
 		vfree(runtime->dma_area);
+		runtime->dma_area = NULL;
+		runtime->dma_bytes = 0;
 	}
-	runtime->dma_area = vzalloc(size);
-	if (!runtime->dma_area)
-		return -ENOMEM;
-	else
-		runtime->dma_bytes = size;
+	if (!runtime->dma_area) {
+		runtime->dma_area = vzalloc(size);
+		if (runtime->dma_area)
+			runtime->dma_bytes = size;
+		else
+			ret = -ENOMEM;
+	}
+	mutex_unlock(&ch->lock);
 
-	return 0; /* Success */
+	return ret;
 }
 
 static int snd_sc0710_hw_capture_free(struct snd_pcm_substream *substream)
 {
 	struct sc0710_audio_dev *chip = snd_pcm_substream_chip(substream);
+	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct sc0710_dev *dev = chip->dev;
-	//struct sc0710_dma_channel *ch = &dev->channel[1];
+	struct sc0710_dma_channel *ch = &dev->channel[1];
 
 	dprintk(1, "%s() rate = %d\n", __func__, substream->runtime->rate);
 
-	/* Stop the stream */
+	/* The runtime goes away with the substream; without this the buffer
+	 * allocated in hw_params leaked on every open/close cycle. */
+	mutex_lock(&ch->lock);
+	vfree(runtime->dma_area);
+	runtime->dma_area = NULL;
+	runtime->dma_bytes = 0;
+	mutex_unlock(&ch->lock);
 
 	return 0;
 }

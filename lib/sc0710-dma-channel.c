@@ -959,7 +959,7 @@ static void sc0710_dma_dequeue_video(struct sc0710_dma_channel *ch,
 	const u8 *woven_frame = NULL;
 	u8 *tm_frame = NULL;
 	/* Host tonemap on both YUYV and BGR24 (preview LUT; no gamut convert). */
-	int want_tm = sc0710_want_sw_tonemap(dev);
+	int want_tm = sc0710_want_sw_tonemap(dev) && !dev->pixfmt->p010;
 	u32 streak_required = dma_resync_tear_streak_required ?
 		dma_resync_tear_streak_required : 1;
 
@@ -1077,7 +1077,9 @@ static void sc0710_dma_dequeue_video(struct sc0710_dma_channel *ch,
 				ch->tear_last_line = -1;
 			}
 
-			ch->tear_validation_frames_left--;
+			/* The streak branch above may already have zeroed it. */
+			if (ch->tear_validation_frames_left > 0)
+				ch->tear_validation_frames_left--;
 		} else {
 			/* Validation needs a contiguous frame buffer and the
 			 * YUYV-only tear detector; disable if unavailable. */
@@ -1179,6 +1181,14 @@ static void sc0710_dma_dequeue_video(struct sc0710_dma_channel *ch,
 				memcpy(dst, src_frame, buffer_size);
 				vb2_set_plane_payload(&vb_buf->vb.vb2_buf, 0, buffer_size);
 			}
+		} else if (dev->pixfmt->p010) {
+			/* The line regroup needs the whole frame's room. */
+			if (source_framesize > buffer_size ||
+			    sc0710_dma_chain_dq_p010(chain, dst, source_w, source_h) < 0) {
+				spin_unlock_irqrestore(&client->buffer_lock, buf_flags);
+				continue;
+			}
+			vb2_set_plane_payload(&vb_buf->vb.vb2_buf, 0, source_framesize);
 		} else {
 			int len;
 			if (source_framesize > buffer_size) {
@@ -1540,6 +1550,9 @@ static struct sc0710_client *sc0710_dma_zc_client(struct sc0710_dma_channel *ch,
 		return NULL;
 	if (ch->zc_stale_trip)
 		return NULL;
+	/* P010 delivery regroups the wire's lines; it cannot DMA in place. */
+	if (ch->dev->pixfmt->p010)
+		return NULL;
 	/* Host tonemap needs a gather/copy path; never DMA into client buffers. */
 	if (sc0710_want_sw_tonemap(ch->dev))
 		return NULL;
@@ -1740,6 +1753,7 @@ int sc0710_dma_channel_service(struct sc0710_dma_channel *ch)
 	bool sentinel;
 	bool stale_completion;
 	int consumed = 0;
+	u32 svc_start, k;
 	int i;
 
 	mutex_lock(&ch->lock);
@@ -1790,7 +1804,14 @@ int sc0710_dma_channel_service(struct sc0710_dma_channel *ch)
 
 	sentinel = zero_copy && ch->mediatype == CHTYPE_VIDEO;
 
-	for (i = 0; i < ch->numDescriptorChains; i++) {
+	/* Scan in ring order starting at the chain expected to complete next:
+	 * when the thread is running behind and several chains are complete,
+	 * a fixed 0..N scan would deliver a wrapped (newer) chain 0 before
+	 * the older chain N-1. */
+	svc_start = ch->svc_next_chain < ch->numDescriptorChains ?
+		ch->svc_next_chain : 0;
+	for (k = 0; k < ch->numDescriptorChains; k++) {
+		i = (svc_start + k) % ch->numDescriptorChains;
 		chain = &ch->chains[i];
 
 		/* An empty chain (failed or partial allocation) has no last buffer;
@@ -1851,6 +1872,7 @@ int sc0710_dma_channel_service(struct sc0710_dma_channel *ch)
 				continue;
 
 			consumed++;
+			ch->svc_next_chain = (i + 1) % ch->numDescriptorChains;
 
 			/* Before anything clears the writebacks: check this
 			 * lap for a descriptor that transferred short. */
@@ -2297,6 +2319,7 @@ int sc0710_dma_channel_start_prep(struct sc0710_dma_channel *ch)
 	sc_write(ch->dev, 1, ch->register_dma_base + 0x94, 0x00fffe7e);
 
 	ch->dma_completed_descriptor_count_last = 0;
+	ch->svc_next_chain = 0; /* the engine restarts at chain 0 */
 	sc_write(ch->dev, 1, ch->reg_dma_completed_descriptor_count, 0);
 	sc_write(ch->dev, 1, ch->reg_sg_start_h, ch->pt_dma >> 32);
 	sc_write(ch->dev, 1, ch->reg_sg_start_l, ch->pt_dma);

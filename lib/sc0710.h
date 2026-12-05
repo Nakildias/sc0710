@@ -443,6 +443,7 @@ struct sc0710_dma_channel
 	/* DMA related items we need to track. */
 	u32                          sg_total_descriptors;
 	u32                          dma_completed_descriptor_count_last;
+	u32                          svc_next_chain; /* chain expected to complete next (ring order) */
 	unsigned long                dma_last_completion_jiffies;
 
 	/* Statistics */
@@ -577,7 +578,21 @@ struct sc0710_pixfmt {
 	bool weave_ok;
 	/* The horizontal-tear detector understands this memory layout. */
 	bool tear_ok;
+	/* 10-bit 4:2:0 in 16-bit words (10 bits MSB-aligned). The wire carries,
+	 * for every two picture rows, a luma line, a luma line and an
+	 * interleaved CbCr line; delivery regroups them into P010's Y plane
+	 * followed by its CbCr plane. bpp is 3 (the frame is w*3*h bytes), a
+	 * line is 2 bytes per pixel, and 0xC8 takes the wire line count. */
+	bool p010;
+	/* Only verified on the 4K Pro. */
+	bool only_4kp;
 };
+
+/* Bytes per line of a format at the given width. */
+static inline u32 sc0710_pixfmt_bpl(const struct sc0710_pixfmt *pf, u32 width)
+{
+	return width * (pf->p010 ? 2 : pf->bpp);
+}
 
 extern const struct sc0710_pixfmt sc0710_pixfmts[];
 extern const unsigned int sc0710_pixfmts_count;
@@ -699,6 +714,11 @@ struct sc0710_dev {
 	u8                         hdr_pipe_bgr24;
 	u8                         hdr_pipe_tonemap;
 	u8                         hdr_pipe_hw_tonemap;
+
+	/* 0xD0 format / 0xC8 line count last given to the FPGA; a change
+	 * needs SC0710_PIPELINE_SETTLE_MS before the stream is started. */
+	u32                        pipeline_last_d0;
+	u32                        pipeline_last_c8;
 	u32                        cable_connected; /* 5V sense: cable physically present */
 	u32                        unlocked_no_timing_count; /* Consecutive polls with no lock and no timing */
 	u32                        lock_dropout_count;       /* 4K Pro: consecutive polls with no lock while previously locked */
@@ -858,6 +878,7 @@ int sc0710_i2c_apply_color_deep(struct sc0710_dev *dev);
 enum sc0710_eotf_e sc0710_effective_eotf(struct sc0710_dev *dev);
 bool sc0710_hdmi_is_hdr(struct sc0710_dev *dev);
 bool sc0710_want_10bit(struct sc0710_dev *dev);
+bool sc0710_has_hw_tonemap(struct sc0710_dev *dev);
 bool sc0710_want_hw_tonemap(struct sc0710_dev *dev);
 bool sc0710_want_sw_tonemap(struct sc0710_dev *dev);
 bool sc0710_prefer_hdr_bgr24(struct sc0710_dev *dev);
@@ -968,6 +989,7 @@ const char *sc0710_colorspace_ascii(enum sc0710_colorspace_e val);
 void sc0710_dma_chain_free(struct sc0710_dma_channel *ch, int nr);
 int  sc0710_dma_chain_alloc(struct sc0710_dma_channel *ch, int nr, int transfer_size);
 void sc0710_dma_chain_dump(struct sc0710_dma_channel *ch, struct sc0710_dma_descriptor_chain *chain, int nr);
+int sc0710_dma_chain_dq_p010(struct sc0710_dma_descriptor_chain *chain, u8 *dst, u32 width, u32 height);
 int sc0710_dma_chain_dq_to_ptr(struct sc0710_dma_channel *ch, struct sc0710_dma_descriptor_chain *chain, u8 *dst, int dstlen);
 
 /* -dma-chains.c */

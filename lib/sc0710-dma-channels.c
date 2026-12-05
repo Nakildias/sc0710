@@ -86,16 +86,39 @@ void sc0710_dma_channels_stop(struct sc0710_dev *dev)
 	}
 }
 
+/* How long the FPGA needs after a new capture format before its output is
+ * stable. Measured on the 4K Pro (4K60 source, alternating YUYV/BGR24
+ * starts): with no wait 1 start in 5 was misaligned, 100-200 ms still left
+ * 2 in 48, 300 ms none in 80. */
+#define SC0710_PIPELINE_SETTLE_MS 300
+
 /* Program the FPGA pipeline registers (height, scaler). GO (D0 bit 0) is NOT
  * set here: the vendor driver sets it only after the XDMA engines are running
  * (GO-last on every traced vendor-driver session start), so the caller does it.
  * This is the single authoritative place for the register sequence.
  * Called from both normal stream start and DMA resync paths.
+ *
+ * May sleep: a changed format is followed by a settle. For up to ~250 ms
+ * after 0xD0 selects a different format the FPGA restarts its output once -
+ * the stream pauses for about 80 ms and resumes with a truncated frame. The
+ * XDMA engine ends a descriptor at each frame's end-of-packet, so a frame
+ * that ends early leaves every later frame starting mid-chain: the picture
+ * is delivered shifted, wrapped and (BGR24) hue-rotated until the next
+ * restart. Starting the engines only after the restart has passed avoids it.
  */
 void sc0710_program_pipeline_regs(struct sc0710_dev *dev)
 {
 	u32 c8 = dev->fmt ? dev->fmt->height : 0x438;
 	u32 d0 = dev->pixfmt->pipeline_d0;
+	/* Reset pulse written before the format: the 8-bit formats keep the
+	 * long-standing 0x4300, P010 pulses bit 9 on top of its own format. */
+	u32 pulse = 0x4300;
+
+	if (dev->pixfmt->p010) {
+		pulse = d0 | 0x200;
+		/* 4:2:0 line groups: three wire lines per two picture rows. */
+		c8 = c8 * 3 / 2;
+	}
 
 	/* Cam Link Pro: bit 0x80 bypasses the FPGA's horizontal half-scaler.
 	 * It changes the wire payload from 1920 to the input's native width
@@ -114,11 +137,18 @@ void sc0710_program_pipeline_regs(struct sc0710_dev *dev)
 	sc_write(dev, 0, 0xCC, 0x00000000);
 	if (dev->board != SC0710_BOARD_ELGATEO_4KP)
 		sc_write(dev, 0, BAR0_00DC, 0x00000000);
-	sc_write(dev, 0, BAR0_00D0, 0x4300);
+	sc_write(dev, 0, BAR0_00D0, pulse);
 	sc_write(dev, 0, BAR0_00D0, d0);
 
 	if (dev->board == SC0710_BOARD_ELGATEO_4KP)
 		sc_write(dev, 0, 0xEC, 0x00000001);
+
+	/* The Cam Link Pro frames its stream in software and is left alone. */
+	if (dev->board != SC0710_BOARD_ELGATO_CAMLINK_PRO &&
+	    (dev->pipeline_last_d0 != d0 || dev->pipeline_last_c8 != c8))
+		msleep(SC0710_PIPELINE_SETTLE_MS);
+	dev->pipeline_last_d0 = d0;
+	dev->pipeline_last_c8 = c8;
 }
 
 int sc0710_dma_channels_start(struct sc0710_dev *dev)
