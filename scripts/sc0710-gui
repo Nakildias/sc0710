@@ -368,14 +368,35 @@ def module_restart():
     return module_load()
 
 
+# Cards whose MCU has the onboard HDR->SDR map (driver: sc0710_has_hw_tonemap).
+ONBOARD_TONEMAP_CARDS = (0x000e, 0x0012)  # 4K60 Pro MK.2, 4K Pro
+# Cards on which hw_tonemap=-1 (card default) means auto rather than off.
+HW_TONEMAP_DEFAULT_ON = (0x0012,)  # 4K Pro
+
+
+def has_onboard_tonemap():
+    return any(c["subsys"] in ONBOARD_TONEMAP_CARDS for c in detect_cards())
+
+
+def effective_hw_tonemap(hw):
+    """Resolve hw_tonemap=-1 (card default) the way the driver does:
+    auto (1) on the 4K Pro, off (0) on every other card."""
+    if hw >= 0:
+        return hw
+    if any(c["subsys"] in HW_TONEMAP_DEFAULT_ON for c in detect_cards()):
+        return 1
+    return 0
+
+
 def current_hdr_mode():
     """Return (mode_key, prefer_sw) for the HDR dropdown + checkbox.
 
     Auto (prefer HW) and Hardware tonemap both write hw=1/sw=0.
     Auto (prefer SW) and Software tonemap both write hw=0/sw=1.
     Use the remembered GUI choice when it still matches those params.
+    hw_tonemap=-1 (card default) is resolved to what the driver does with it.
     """
-    hw = param_int("hw_tonemap")
+    hw = effective_hw_tonemap(param_int("hw_tonemap"))
     sw = param_int("sw_tonemap")
     bgr = param_int("hdr_bgr24")
     remembered, rem_prefer = load_hdr_ui_choice()
@@ -399,6 +420,12 @@ def current_hdr_mode():
         return "hw", False
     if sw in (1, 2) and hw == 0:
         return "sw", False
+    # The onboard map wins over the host one in the driver, whatever
+    # sw_tonemap / hdr_bgr24 say (the 4K Pro's defaults land here).
+    if hw in (1, 2) and has_onboard_tonemap():
+        if remembered == "auto" and not rem_prefer:
+            return "auto", False
+        return "hw", False
     return None, False
 
 
@@ -838,7 +865,8 @@ def _run_gui(qt):
             self.hdr_prefer_sw_cb = W.QCheckBox("Prefer software tonemap")
             self.hdr_prefer_sw_cb.setToolTip(
                 "When Auto is selected: use host CPU tonemap instead of the "
-                "MK.2 MCU (hardware tonemap is the default)")
+                "card's onboard tonemap (MK.2 / 4K Pro MCU; hardware "
+                "tonemap is the default)")
             self.hdr_prefer_sw_cb.toggled.connect(self._hdr_prefer_sw_changed)
             se.addRow("", self.hdr_prefer_sw_cb)
             rl.addWidget(sett)
