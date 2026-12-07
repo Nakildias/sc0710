@@ -23,6 +23,18 @@ High-performance, multi-client Linux driver for the Elgato 4K60 Pro MK.2, 4K Pro
 
 All three cards share the same `12ab:0710` PCI device ID but use different board profiles in the driver.
 
+### Elgato 4K60 Pro MK.1
+
+The first-generation **4K60 Pro MK.1** (`12ab:0371`, four YUAN MZ0380 chips behind a PCIe switch) is a
+completely different design and has its own driver: **[mz0380](https://github.com/Nakildias/mz0380)**.
+You don't need to pick the right one yourself: **the install command of either repository installs the
+driver your card needs** (see [Automatic installation](#automatic-installation-recommended)).
+
+| Card | PCI ID | Driver |
+|------|--------|--------|
+| Elgato 4K60 Pro MK.2 / 4K Pro / Cam Link Pro | `12ab:0710` | **sc0710** (this repository) |
+| Elgato 4K60 Pro MK.1 | `12ab:0371` | [mz0380](https://github.com/Nakildias/mz0380) |
+
 ## Kernel compatibility
 
 | Distribution | Status | Notes |
@@ -44,6 +56,24 @@ Unified installer — auto-detects atomic vs standard distros. Supported on Arch
 ```bash
 sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/Nakildias/sc0710/main/scripts/install-sc0710.sh)"
 ```
+
+**Works for both drivers.** The installer checks which card is in the machine first:
+
+| Card found | What happens |
+|------------|--------------|
+| MK.2 / 4K Pro / Cam Link Pro | Installs sc0710 |
+| 4K60 Pro MK.1 | Hands over to the [mz0380](https://github.com/Nakildias/mz0380) installer |
+| Both | Installs sc0710, then mz0380 |
+| None (card not installed yet) | Installs sc0710; add `--driver mz0380` (or `--driver both`) to choose |
+
+To pass the option through the one-liner:
+
+```bash
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/Nakildias/sc0710/main/scripts/install-sc0710.sh)" _ --driver mz0380
+```
+
+The mz0380 repository's install command behaves the same way. The AUR packages are per driver
+(`sc0710-dkms-git`, `mz0380-dkms-git`); the sc0710 package prints a note if it finds an MK.1.
 
 **Standard distros** get DKMS (optional) or a manual module build, `sc0710-cli`, and boot-time module loading via `modules-load.d`.
 
@@ -173,6 +203,11 @@ For development or unsupported distros.
 ## Driver management (`sc0710-cli`)
 
 Installed by the automatic installer, the AUR package, and the NixOS module. Provides real-time control on both atomic and standard distros.
+
+Also available as **`capture-card-cli`** (and the GUI as **`capture-card-gui`**). These generic names
+are shared with the [mz0380](https://github.com/Nakildias/mz0380) driver tools: each installer creates
+them only if they are free or already point to its own driver, and never replaces the other driver's.
+On a machine with both drivers, use `sc0710-cli` / `mz0380-cli` directly.
 
 | Command | Alias | Description |
 |---------|-------|-------------|
@@ -383,6 +418,7 @@ sudo sh -c 'echo 1 > /proc/sys/vm/compact_memory'
 |---------|-------------|
 | **4K Pro or Cam Link Pro: no `/dev/video*` after cold boot** | `sudo dmesg \| grep sc0710` for the probe error; if firmware is missing run `extract-firmware.sh`, then `sudo sc0710-cli --restart` |
 | **Module won't unload** (app in use) | `sc0710-cli --unload` stops PipeWire first; close OBS/etc. |
+| **CachyOS EAC kernel** (`…-cachyos-eac`): "headers missing", module won't load | Not supported: this kernel only loads modules signed by CachyOS. Boot the regular `linux-cachyos` kernel to use the card ([CachyOS wiki](https://wiki.cachyos.org/configuration/easy_anti_cheat/)) |
 | **Atomic: module not built after kernel update** | `sudo sc0710-cli --rebuild` or check `journalctl -u sc0710-build.service -b` |
 | **Driver still present after `--remove`** | Run `sudo sc0710-cli --remove` again, then the [removal check script](#verify-complete-removal) |
 | **4K60 tearing / frame shifts** at max bandwidth | Under investigation; try lower resolution/refresh or close extra consumers in the meantime |
@@ -391,6 +427,7 @@ For GitHub issues, attach output from `sc0710-cli --dump`.
 
 ## Known limitations / roadmap
 
+* **CachyOS Easy Anti-Cheat kernel** (`linux-cachyos-eac`) — not supported and cannot be: it only loads modules signed by CachyOS, so DKMS/self-built drivers never load on it. Boot the regular kernel to capture; the installer and `sc0710-cli` explain this when they detect the EAC kernel
 * **4K60 DMA tearing** — horizontal tears or frame shifts at 4K60 (~995 MB/s) under heavy load; **under active investigation**
 * **10-bit formats** — `P010` on the 4K Pro only (untested on the MK.2); the bit-packed 10-bit mode the Windows driver uses to save bandwidth and 4:2:2 `P210` are not implemented
 * **Cam Link Pro source modes**: 3840x2160 and 1920x1080 sources are tested (4K30 and 1080p60, live together); other resolutions and HDR metadata are not handled yet.
