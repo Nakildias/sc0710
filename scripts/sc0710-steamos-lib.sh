@@ -327,6 +327,22 @@ sc0710_steamos_wait_online() {
 
 # --- Userspace tools -------------------------------------------------------
 
+# Create /usr/local/bin/<alias> -> /usr/local/bin/<target> unless the alias
+# already belongs to another driver (e.g. mz0380). Same rule as install_alias in
+# install-sc0710.sh: never replace an alias that resolves to something other
+# than an sc0710 binary.
+sc0710_steamos_install_alias() {
+    local alias_path="/usr/local/bin/$1" target="/usr/local/bin/$2" current
+
+    if [[ -L "$alias_path" ]]; then
+        current="$(readlink "$alias_path")"
+        [[ "$(basename "$current")" == sc0710-* ]] || return 0
+    elif [[ -e "$alias_path" ]]; then
+        return 0
+    fi
+    ln -sfn "$target" "$alias_path"
+}
+
 # Re-install the CLI and GUIs into /usr/local/bin from the persistent tree.
 # An A/B update empties /usr/local, so the boot service calls this to heal it.
 # Mirrors the "Install CLI Utility" step of install-sc0710.sh — keep both in
@@ -347,6 +363,12 @@ sc0710_steamos_install_tools() {
             install -m755 "$scripts/$tool" "/usr/local/bin/$tool" || true
         fi
     done
+    if [[ -x /usr/local/bin/sc0710-cli ]]; then
+        sc0710_steamos_install_alias capture-card-cli sc0710-cli || true
+    fi
+    if [[ -x /usr/local/bin/sc0710-gui ]]; then
+        sc0710_steamos_install_alias capture-card-gui sc0710-gui || true
+    fi
 
     if [[ -f "$scripts/mk2-set-edid.c" && ! -x /usr/local/bin/mk2-set-edid ]]; then
         cc -O2 -o /usr/local/bin/mk2-set-edid "$scripts/mk2-set-edid.c" 2>/dev/null || \

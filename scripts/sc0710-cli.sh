@@ -1600,6 +1600,36 @@ if [[ $# -eq 0 ]]; then
     exit 0
 fi
 
+# --- CachyOS Easy Anti-Cheat kernel ---
+# linux-cachyos-eac only loads modules signed by CachyOS (Easy Anti-Cheat Linux
+# v2 checks the whole boot chain), so this driver can never load on it. Say so
+# instead of failing with a build or modprobe error. Same check in mz0380-cli.
+is_eac_kernel() {
+    [[ "$(uname -r)" =~ (^|-)eac(-|$) ]]
+}
+
+eac_kernel_notice() {
+    echo -e "${YELLOW}[WARNING]${NC} ${BOLD}CachyOS Easy Anti-Cheat kernel detected ($(uname -r)).${NC}"
+    echo -e "    This kernel only loads modules signed by CachyOS, so the ${DRV_NAME} driver cannot"
+    echo -e "    be built or loaded on it: the capture card does not work while it is booted."
+    echo -e "    To use the card, reboot and pick the regular ${BOLD}linux-cachyos${NC} kernel in the boot menu."
+    echo -e "    Details: https://wiki.cachyos.org/configuration/easy_anti_cheat/"
+}
+
+if is_eac_kernel; then
+    case "$1" in
+        -l|--load|--restart|-d|--debug|-ht|--hdr-toggle|-it|--image-toggle| \
+        -kaa|--keep-audio-alive|-pt|--procedural-timings|-U|--update|--rebuild|--rate-decode)
+            eac_kernel_notice
+            exit 1
+            ;;
+        -s|--status)
+            eac_kernel_notice
+            echo ""
+            ;;
+    esac
+fi
+
 # --- Command Handler ---
 # SteamOS: these commands write to /etc, /usr/local or /lib/modules, all on the
 # read-only rootfs. Unlock once here; the trap in steamos_rw re-locks on exit.
@@ -2193,7 +2223,13 @@ case "$1" in
             sc0710_dkms_run_cleanup
         fi
         sc0710_cli_remove_user_state
-        rm -f /usr/local/bin/sc0710-cli
+        # Generic aliases (shared with mz0380): only remove them while they are ours.
+        for _alias in /usr/local/bin/capture-card-cli /usr/local/bin/capture-card-gui; do
+            if [[ -L "$_alias" && "$(basename "$(readlink "$_alias")")" == sc0710-* ]]; then
+                rm -f "$_alias"
+            fi
+        done
+        rm -f /usr/local/bin/sc0710-cli /usr/local/bin/sc0710-gui
         # EDID / HDR tooling installed alongside the CLI
         rm -f /usr/local/bin/sc0710-edid-config /usr/local/bin/sc0710-hdr-config \
             /usr/local/bin/mk2-set-edid /usr/local/bin/mk2-set-tonemap

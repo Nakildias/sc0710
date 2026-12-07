@@ -351,9 +351,29 @@ def module_unload():
     return False, err or "Module still in use — close capture apps and retry"
 
 
+# linux-cachyos-eac only loads modules signed by CachyOS (Easy Anti-Cheat Linux
+# v2 checks the boot chain), so the driver can never load on it. Same check as
+# sc0710-cli and the installer.
+EAC_HINT = (
+    "You are running CachyOS's Easy Anti-Cheat kernel. It only loads kernel\n"
+    "modules signed by CachyOS, so the sc0710 driver cannot be built or loaded\n"
+    "on it: the capture card does not work while this kernel is booted.\n\n"
+    "To use the card, reboot and pick the regular linux-cachyos kernel in the\n"
+    "boot menu. Games that need Easy Anti-Cheat Linux v2 only run on the EAC\n"
+    "kernel, so you choose one or the other per boot.\n\n"
+    "Details: https://wiki.cachyos.org/configuration/easy_anti_cheat/")
+
+
+def eac_kernel():
+    """True on CachyOS's Easy Anti-Cheat kernel (e.g. 7.3.7-2-cachyos-eac)."""
+    return re.search(r"(^|-)eac(-|$)", os.uname().release) is not None
+
+
 def module_load():
     if module_loaded():
         return True, "Already loaded"
+    if eac_kernel():
+        return False, EAC_HINT
     ok, err = sudo_run(["modprobe", "sc0710"], timeout=60)
     if module_loaded():
         return True, "Driver loaded"
@@ -769,6 +789,21 @@ def _run_gui(qt):
             head.addWidget(self.refresh_btn)
             root.addLayout(head)
 
+            # CachyOS Easy Anti-Cheat kernel banner
+            self.eac_banner = W.QFrame()
+            self.eac_banner.setFrameShape(W.QFrame.Shape.StyledPanel)
+            self.eac_banner.hide()
+            eb = W.QHBoxLayout(self.eac_banner)
+            eb.setContentsMargins(10, 6, 10, 6)
+            self.eac_label = W.QLabel("")
+            self.eac_label.setWordWrap(True)
+            eb.addWidget(self.eac_label, 1)
+            self.eac_help_btn = W.QPushButton("Why?…")
+            self.eac_help_btn.clicked.connect(
+                lambda: W.QMessageBox.information(self, "Easy Anti-Cheat kernel", EAC_HINT))
+            eb.addWidget(self.eac_help_btn)
+            root.addWidget(self.eac_banner)
+
             # Update / pre-release banner
             self.ver_banner = W.QFrame()
             self.ver_banner.setFrameShape(W.QFrame.Shape.StyledPanel)
@@ -1001,11 +1036,22 @@ def _run_gui(qt):
             self._hdr_mode_ui()
             self._suppress = False
 
-            self.load_btn.setEnabled(not loaded and not self._busy)
+            eac = eac_kernel()
+            if eac:
+                self.eac_label.setText(
+                    f"<b>CachyOS Easy Anti-Cheat kernel</b> ({os.uname().release}): "
+                    "the capture card cannot work on this kernel. "
+                    "Boot the regular linux-cachyos kernel to capture.")
+                self.eac_banner.show()
+            else:
+                self.eac_banner.hide()
+
+            # On the EAC kernel loading can never work (the CLI refuses too).
+            self.load_btn.setEnabled(not loaded and not self._busy and not eac)
             self.unload_btn.setEnabled(loaded and not self._busy)
-            self.restart_btn.setEnabled(not self._busy)
+            self.restart_btn.setEnabled(not self._busy and not eac)
             self.dump_btn.setEnabled(not self._busy)
-            self.update_btn.setEnabled(not self._busy)
+            self.update_btn.setEnabled(not self._busy and not eac)
             self.preview_btn.setEnabled(loaded and not self._busy)
             for w in (self.debug_cb, self.images_cb, self.timing_box,
                       self.hdr_box, self.hdr_prefer_sw_cb, self.hw_ab_btn,

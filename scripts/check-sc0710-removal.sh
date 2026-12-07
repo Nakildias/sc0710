@@ -126,6 +126,24 @@ if [[ "$cli_traces" == "false" ]]; then
     fi
 fi
 
+for gui_path in /usr/bin/sc0710-gui /usr/local/bin/sc0710-gui; do
+    if [[ -e "$gui_path" ]]; then
+        trace_found "Manager GUI installed" "$gui_path"
+    fi
+done
+
+# capture-card-cli / capture-card-gui are shared with mz0380: only report the
+# ones that still point at sc0710.
+alias_traces=false
+for alias_path in /usr/bin/capture-card-cli /usr/bin/capture-card-gui \
+                  /usr/local/bin/capture-card-cli /usr/local/bin/capture-card-gui; do
+    if [[ -L "$alias_path" && "$(basename "$(readlink "$alias_path")")" == sc0710-* ]]; then
+        alias_traces=true
+        trace_found "sc0710 alias present" "$alias_path -> $(readlink "$alias_path")"
+    fi
+done
+[[ "$alias_traces" == "false" ]] && trace_clear "No capture-card-* aliases pointing at sc0710"
+
 desktop_traces=false
 for user_home in /home/* /root; do
     desktop_file="${user_home}/.local/share/applications/sc0710-gui.desktop"

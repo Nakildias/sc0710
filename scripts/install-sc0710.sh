@@ -10,7 +10,10 @@
 #   scripts/sc0710-steamos-lib.sh for why the source cannot live in /var)
 # - Non-atomic (Arch, Fedora, Debian, etc.): apt/pacman/dnf, DKMS or manual build
 #
-# Usage: sudo bash install-sc0710.sh [--force] [--noconfirm]
+# Usage: sudo bash install-sc0710.sh [--force] [--noconfirm] [--driver sc0710|mz0380|both]
+#
+# A 4K60 Pro MK.1 (12ab:0371) uses the separate mz0380 driver; this installer
+# detects it and hands over to the mz0380 installer (see select_driver).
 
 # --- Auto-elevate to root ---
 if [[ $EUID -ne 0 ]]; then
@@ -454,6 +457,26 @@ EOF
     done
 }
 
+# Alias symlink in /usr/local/bin (capture-card-cli / capture-card-gui).
+# Shared with the mz0380 driver tools: never replace an alias that resolves to
+# anything other than an sc0710 binary.
+install_alias() {
+    local name="$1" target="$2" path="/usr/local/bin/$1" current
+
+    if [[ -L "$path" ]]; then
+        current="$(readlink "$path")"
+        if [[ "$(basename "$current")" != sc0710-* ]]; then
+            msg2 "Alias ${name} already points to ${current}; left unchanged."
+            return 0
+        fi
+    elif [[ -e "$path" ]]; then
+        msg2 "${path} already exists and is not an sc0710 alias; left unchanged."
+        return 0
+    fi
+    ln -sfn "/usr/local/bin/${target}" "$path"
+    log "Alias ${path} -> /usr/local/bin/${target}"
+}
+
 # sc0710-cli --gui/--edid-config/--hdr-config need a Qt binding to run at
 # all, and nothing else on any of these distros installs one by default.
 # Without it, the GUI dispatch in sc0710-cli.sh prints instructions and
@@ -540,14 +563,142 @@ check_kernel_consistency() {
     fi
 }
 
+# --- Card detection and driver handoff ---
+# Elgato's PCIe capture cards need one of two drivers, and either project's
+# installer installs the right one:
+#   sc0710  4K60 Pro MK.2, 4K Pro, Cam Link Pro   (PCI 12ab:0710)
+#   mz0380  4K60 Pro MK.1                         (PCI 12ab:0371)
+# When only the other driver's card is present, this installer hands over to
+# that driver's installer; with both cards present it installs both.
+# --driver sc0710|mz0380|both overrides the detection (e.g. card not plugged in
+# yet). CAPTURE_CARD_HANDOFF=1 marks a handed-over run so the two never loop.
+# Keep this block in sync with scripts/install-mz0380.sh in the mz0380 repo.
+SELF_DRV="sc0710"
+SELF_PCI_DEVICE="0x0710"
+SELF_CARD_LABEL="Elgato 4K60 Pro MK.2 / 4K Pro / Cam Link Pro"
+OTHER_DRV="mz0380"
+OTHER_PCI_DEVICE="0x0371"
+OTHER_CARD_LABEL="Elgato 4K60 Pro MK.1"
+OTHER_INSTALL_URL="https://raw.githubusercontent.com/Nakildias/mz0380/main/scripts/install-mz0380.sh"
+DRIVER_CHOICE=""
+INSTALL_OTHER_AFTER=false
+PASS_ARGS=()
+
+# Success when a YUAN (12ab) PCI device with the given device ID is present.
+elgato_pci_present() {
+    local dev
+    for dev in /sys/bus/pci/devices/*; do
+        [[ -r "$dev/vendor" && -r "$dev/device" ]] || continue
+        [[ "$(<"$dev/vendor")" == "0x12ab" && "$(<"$dev/device")" == "$1" ]] && return 0
+    done
+    return 1
+}
+
+# Download and run the other driver's installer (already root, same flags).
+# It runs from an empty temp directory so it never reads this checkout's files
+# (both installers look for ./version in the current directory).
+run_other_installer() {
+    local tmpdir status=0
+    tmpdir="$(mktemp -d "/tmp/${OTHER_DRV}-install.XXXXXX")" || { error "Could not create a temp directory."; return 1; }
+    if ! curl -fsSL "$OTHER_INSTALL_URL" -o "${tmpdir}/install.sh"; then
+        error "Could not download the ${OTHER_DRV} installer from ${OTHER_INSTALL_URL}"
+        rm -rf "${tmpdir:?}"
+        return 1
+    fi
+    ( cd "$tmpdir" && CAPTURE_CARD_HANDOFF=1 bash "${tmpdir}/install.sh" "${PASS_ARGS[@]}" ) || status=$?
+    rm -rf "${tmpdir:?}"
+    return "$status"
+}
+
+# Decide which driver(s) to install. May hand over and exit.
+select_driver() {
+    local have_self=false have_other=false
+    [[ "${CAPTURE_CARD_HANDOFF:-0}" == "1" ]] && return 0
+
+    elgato_pci_present "$SELF_PCI_DEVICE" && have_self=true
+    elgato_pci_present "$OTHER_PCI_DEVICE" && have_other=true
+
+    case "$DRIVER_CHOICE" in
+        "") ;;
+        "$SELF_DRV") return 0 ;;
+        "$OTHER_DRV") have_self=false; have_other=true ;;
+        both) have_self=true; have_other=true ;;
+        *) die "Unknown --driver '${DRIVER_CHOICE}' (use ${SELF_DRV}, ${OTHER_DRV} or both)." ;;
+    esac
+
+    if [[ "$have_other" == "true" && "$have_self" == "false" ]]; then
+        if [[ -n "$DRIVER_CHOICE" ]]; then
+            msg "Installing the ${OTHER_DRV} driver (--driver ${DRIVER_CHOICE})."
+        else
+            msg "${OTHER_CARD_LABEL} detected: this card uses the ${OTHER_DRV} driver."
+        fi
+        msg2 "Handing over to the ${OTHER_DRV} installer..."
+        if run_other_installer; then
+            exit 0
+        fi
+        exit 1
+    fi
+    if [[ "$have_other" == "true" ]]; then
+        msg "Cards for both drivers: installing ${SELF_DRV} now, then ${OTHER_DRV} for the ${OTHER_CARD_LABEL}."
+        INSTALL_OTHER_AFTER=true
+    elif [[ "$have_self" == "false" ]]; then
+        msg2 "No Elgato PCIe card detected: installing ${SELF_DRV} (${SELF_CARD_LABEL})."
+        msg2 "For the ${OTHER_CARD_LABEL}, run this installer with --driver ${OTHER_DRV}."
+    fi
+}
+
 # --- Argument Parsing ---
 while [[ $# -gt 0 ]]; do
     case $1 in
-        -f|--force) FORCE_INSTALL=true; shift ;;
-        --noconfirm) NOCONFIRM=true; shift ;;
+        -f|--force) FORCE_INSTALL=true; PASS_ARGS+=("$1"); shift ;;
+        --noconfirm) NOCONFIRM=true; PASS_ARGS+=("$1"); shift ;;
+        --driver=*) DRIVER_CHOICE="${1#*=}"; shift ;;
+        --driver)
+            DRIVER_CHOICE="${2:-}"
+            shift
+            if [[ $# -gt 0 ]]; then shift; fi
+            ;;
         *) shift ;;
     esac
 done
+
+# --- CachyOS Easy Anti-Cheat kernel ---
+# linux-cachyos-eac only loads modules signed by CachyOS (Easy Anti-Cheat Linux
+# v2 checks the whole boot chain), so no self-built driver can load on it. Stop
+# with an explanation instead of failing later with "headers missing".
+# Keep in sync with scripts/install-mz0380.sh in the mz0380 repo.
+is_eac_kernel() {
+    [[ "$1" =~ (^|-)eac(-|$) ]]
+}
+
+check_eac_kernel() {
+    local k
+    if is_eac_kernel "$KERNEL_VER"; then
+        echo ""
+        warning "CachyOS Easy Anti-Cheat kernel detected (${KERNEL_VER})."
+        echo "    This kernel only loads modules signed by CachyOS (Easy Anti-Cheat Linux v2"
+        echo "    checks the whole boot chain), so the ${DRV_NAME} driver cannot be built or"
+        echo "    loaded on it. The capture card does not work while this kernel is booted."
+        echo ""
+        echo "    To use the card: reboot, pick the regular linux-cachyos kernel in the boot"
+        echo "    menu, and run this installer again from there."
+        echo "    Details: https://wiki.cachyos.org/configuration/easy_anti_cheat/"
+        echo ""
+        log "Aborted: running the EAC kernel ${KERNEL_VER}"
+        exit 1
+    fi
+    for k in /usr/lib/modules/*; do
+        [[ -d "$k" ]] || continue
+        if is_eac_kernel "$(basename "$k")"; then
+            msg2 "Note: the CachyOS EAC kernel ($(basename "$k")) is installed. The capture card"
+            msg2 "does not work while that kernel is booted (it only loads CachyOS-signed modules)."
+            break
+        fi
+    done
+}
+
+check_eac_kernel
+select_driver
 
 # Set trap AFTER argument parsing
 trap cleanup EXIT INT TERM
@@ -1323,6 +1474,14 @@ else
     warning "scripts/sc0710-gui not found. Manager GUI not installed."
 fi
 
+# Generic aliases shared with the mz0380 (4K60 Pro MK.1) driver tools
+if [[ -x /usr/local/bin/sc0710-cli ]]; then
+    install_alias capture-card-cli sc0710-cli
+fi
+if [[ -x /usr/local/bin/sc0710-gui ]]; then
+    install_alias capture-card-gui sc0710-gui
+fi
+
 # Raw EDID writer helper — compiled here (never shipped as a binary).
 if [[ -f "$SOURCE/scripts/mk2-set-edid.c" ]]; then
     if { command -v cc >/dev/null 2>&1 && cc -O2 -o /usr/local/bin/mk2-set-edid "$SOURCE/scripts/mk2-set-edid.c"; } \
@@ -1393,7 +1552,19 @@ echo -e "      ${BOLD}sc0710-cli --rebuild${NC}        Force rebuild for current
 echo -e "      ${BOLD}sc0710-cli -U${NC}  or  ${BOLD}--update${NC}   Pull latest & rebuild"
 echo -e "      ${BOLD}sc0710-cli -r/R${NC} or ${BOLD}--remove${NC} Complete uninstall"
 echo -e "      ${BOLD}sc0710-cli -h${NC}  or  ${BOLD}--help${NC}     Show all options"
+echo -e "    Also available as ${BOLD}capture-card-cli${NC} / ${BOLD}capture-card-gui${NC} (if not taken by another driver)."
 echo ""
+
+# A 4K60 Pro MK.1 is in the machine as well: install its driver now.
+if [[ "$INSTALL_OTHER_AFTER" == "true" ]]; then
+    msg "Installing the ${OTHER_DRV} driver for the ${OTHER_CARD_LABEL}..."
+    if ! run_other_installer; then
+        warning "${OTHER_DRV} installation failed. Retry with:"
+        echo -e "    ${BOLD}sudo bash -c \"\$(curl -fsSL ${OTHER_INSTALL_URL})\"${NC}"
+    fi
+    echo ""
+fi
+
 echo -e " ${BLUE}->${NC} Installation log available at: ${BOLD}$LOG_FILE${NC}"
 echo ""
 
