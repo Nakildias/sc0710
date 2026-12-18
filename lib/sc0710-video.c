@@ -223,11 +223,7 @@ MODULE_PARM_DESC(use_status_images, "Show status images (1) or colorbars (0)");
                 printk(KERN_DEBUG "%s: " fmt, dev->name, ## arg);\
         } while (0)
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4,14,0)
-static void sc0710_vid_timeout(unsigned long data);
-#else
-static void sc0710_vid_timeout(struct timer_list *t);
-#endif
+static void sc0710_vid_timeout(struct work_struct *work);
 
 const char *sc0710_colorimetry_ascii(enum sc0710_colorimetry_e val)
 {
@@ -475,8 +471,8 @@ static void fill_frame_from_image(unsigned char *dest_frame,
 		return;
 	}
 
-	/* Placeholders now go out at a fraction of the frame rate from timer
-	 * context, so skip the per-pixel scaler when rows can be copied whole
+	/* Placeholders now go out at a fraction of the frame rate from the
+	 * placeholder work, so skip the per-pixel scaler when rows can be copied whole
 	 * (the 1920-wide status art into a 1920-wide buffer). */
 	if (dest_width == src_width) {
 		for (dest_y = 0; dest_y < dest_height; dest_y++)
@@ -598,7 +594,7 @@ static void generate_status_frames_if_needed(struct sc0710_dev *dev)
 	mutex_lock(&status_frames_lock);
 	if (!status_frames_generated) {
 		/* Build both frames completely before publishing the pointers: the
-		 * timer path reads them without the lock, so a half-drawn frame or
+		 * placeholder work reads them without the lock, so a half-drawn frame or
 		 * error-path vfree must never be visible through them. */
 		nosignal = vmalloc(frame_size);
 		nodevice = vmalloc(frame_size);
@@ -622,7 +618,7 @@ static void generate_status_frames_if_needed(struct sc0710_dev *dev)
 		goto out;
 
 	/* Cache the NV12 conversions once. Rebuilding three or four status
-	 * pictures in the timer callback can otherwise starve the polling DMA
+	 * pictures in the placeholder work can otherwise starve the polling DMA
 	 * service long enough for the hardware ring to overrun. */
 	ns_hd = vmalloc(SC0710_CLP_HD_SIZEIMAGE);
 	nd_hd = vmalloc(SC0710_CLP_HD_SIZEIMAGE);
@@ -649,8 +645,8 @@ out:
 	mutex_unlock(&status_frames_lock);
 }
 
-/* Called at module exit, after every device (and so every timer that could
- * read these) is gone. */
+/* Called at module exit, after every device (and so every placeholder work
+ * that could read these) is gone. */
 void sc0710_video_free_status_frames(void)
 {
 	mutex_lock(&status_frames_lock);
@@ -1694,8 +1690,8 @@ static int sc0710_buf_prepare(struct vb2_buffer *vb)
 
 		/* Map the kernel view now, in process context: the copy
 		 * fallback and placeholder paths read the vaddr under
-		 * spinlocks/timer context, where dma-sg's lazy first
-		 * mapping must not happen. */
+		 * spinlocks, where dma-sg's lazy first mapping must not
+		 * happen. */
 		if (!vb2_plane_vaddr(vb, 0))
 			return -ENOMEM;
 	}
@@ -1820,7 +1816,7 @@ static int sc0710_start_streaming(struct vb2_queue *q, unsigned int count)
 		dprintk(1, "%s() No signal - will deliver placeholder frames\n", __func__);
 	}
 
-	/* Start timer for delivering frames (real or placeholder). With no
+	/* Start the work for delivering frames (real or placeholder). With no
 	 * signal the first placeholder goes out almost at once, so the client
 	 * has a frame before its own watchdog fires; with a live signal the
 	 * first real frame arrives well inside the normal timeout. */
@@ -1835,8 +1831,8 @@ static int sc0710_start_streaming(struct vb2_queue *q, unsigned int count)
 		if (!rate_fmt)
 			rate_fmt = dev->last_fmt ? dev->last_fmt :
 				sc0710_get_default_format();
-		mod_timer(&ch->timeout, jiffies + (live ? VBUF_TIMEOUT :
-			sc0710_placeholder_interval(rate_fmt)));
+		mod_delayed_work(system_unbound_wq, &ch->timeout,
+			live ? VBUF_TIMEOUT : sc0710_placeholder_interval(rate_fmt));
 	}
 
 	return 0;
@@ -1868,8 +1864,8 @@ static void sc0710_stop_streaming(struct vb2_queue *q)
 	 * kthread_dma_lock serializes against an in-flight resync, whose
 	 * client snapshot would otherwise go stale here and restart DMA with
 	 * no clients left.  Stop the channels first (serialized against the
-	 * service thread via ch->lock), then delete the timer, so a service
-	 * pass can't re-arm the timer after timer_delete_sync(). */
+	 * service thread via ch->lock), then cancel the work, so a service
+	 * pass can't re-arm it after cancel_delayed_work_sync(). */
 	if (refcount <= 0 || dev->board == SC0710_BOARD_ELGATO_CAMLINK_PRO) {
 		mutex_lock(&dev->kthread_dma_lock);
 		if (refcount <= 0)
@@ -1891,7 +1887,7 @@ static void sc0710_stop_streaming(struct vb2_queue *q)
 				sc0710_dma_channel_untarget_all(ch);
 		}
 		if (refcount <= 0)
-			timer_delete_sync(&ch->timeout);
+			cancel_delayed_work_sync(&ch->timeout);
 		mutex_unlock(&dev->kthread_dma_lock);
 	}
 
@@ -2357,15 +2353,12 @@ static const struct v4l2_ioctl_ops cobalt_ioctl_empty_ops = {
 #endif
 };
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4,14,0)
-static void sc0710_vid_timeout(unsigned long data)
+/* Runs on system_unbound_wq and is cancelled synchronously with
+ * kthread_dma_lock and ch->lock held, so it must never take a mutex. */
+static void sc0710_vid_timeout(struct work_struct *work)
 {
-	struct sc0710_dma_channel *ch = (struct sc0710_dma_channel *)data;
-#else
-static void sc0710_vid_timeout(struct timer_list *t)
-{
-	struct sc0710_dma_channel *ch = container_of(t, struct sc0710_dma_channel, timeout);
-#endif
+	struct sc0710_dma_channel *ch = container_of(to_delayed_work(work),
+		struct sc0710_dma_channel, timeout);
 	struct sc0710_dev *dev = ch->dev;
 	struct sc0710_client *client;
 	const struct sc0710_format *fmt;
@@ -2523,7 +2516,7 @@ static void sc0710_vid_timeout(struct timer_list *t)
 
 	/* Re-set the buffer timeout if any clients are still streaming */
 	if (any_streaming)
-		mod_timer(&ch->timeout, jiffies +
+		mod_delayed_work(system_unbound_wq, &ch->timeout,
 			sc0710_placeholder_interval(live_fmt ? live_fmt : fmt));
 }
 
@@ -2575,8 +2568,8 @@ void sc0710_video_unregister(struct sc0710_dma_channel *ch)
 }
 
 /* Remove-path disconnect, after the node is unregistered and in-flight
- * ioctls drained: shut the frame timer down (later mod_timer calls are
- * silently ignored) and error the client queues so blocked DQBUF/poll/read
+ * ioctls drained: disable the frame work (later mod_delayed_work and
+ * cancel calls are no-ops) and error the client queues so blocked DQBUF/poll/read
  * waiters wake with -EIO - nothing will complete their buffers again. New
  * clients can't appear (open is refused once the node is unregistered). */
 void sc0710_video_disconnect(struct sc0710_dma_channel *ch)
@@ -2584,7 +2577,7 @@ void sc0710_video_disconnect(struct sc0710_dma_channel *ch)
 	struct sc0710_client *client;
 	unsigned long flags;
 
-	timer_shutdown_sync(&ch->timeout);
+	disable_delayed_work_sync(&ch->timeout);
 
 	spin_lock_irqsave(&ch->client_list_lock, flags);
 	list_for_each_entry(client, &ch->client_list, list)
@@ -2620,13 +2613,7 @@ int sc0710_video_register(struct sc0710_dma_channel *ch)
 
 	spin_lock_init(&ch->slock);
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4,14,0)
-	init_timer(&ch->timeout);
-	ch->timeout.function = sc0710_vid_timeout;
-	ch->timeout.data     = (unsigned long)ch;
-#else
-	timer_setup(&ch->timeout, sc0710_vid_timeout, 0);
-#endif
+	INIT_DELAYED_WORK(&ch->timeout, sc0710_vid_timeout);
 
 	/* The EDID source selector works on both supported boards: the MK2 MCU
 	 * speaks the same fn-call protocol with the same ack signatures,

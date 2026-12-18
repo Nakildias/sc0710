@@ -390,7 +390,7 @@ void sc0710_reset_dma_frame_sync(struct sc0710_dev *dev)
 
 			usleep_range(5000, 6000);
 
-			timer_delete_sync(&ch->timeout);
+			cancel_delayed_work_sync(&ch->timeout);
 
 			mb();
 
@@ -443,9 +443,9 @@ void sc0710_reset_dma_frame_sync(struct sc0710_dev *dev)
 		else
 			sc_clr(dev, 0, BAR0_00D0, 0x0001);
 
-		/* Phase 1 deleted the frame timers; re-arm them so streaming
+		/* Phase 1 cancelled the frame work; re-arm it so streaming
 		 * clients get placeholder frames instead of blocking in DQBUF.
-		 * Audio has no timer (only video registration sets one up). */
+		 * Audio has none (only video registration sets one up). */
 		for (ch_idx = 0; ch_idx < SC0710_MAX_CHANNELS; ch_idx++) {
 			ch = &dev->channel[ch_idx];
 			if (!ch->enabled || ch->mediatype != CHTYPE_VIDEO)
@@ -453,7 +453,7 @@ void sc0710_reset_dma_frame_sync(struct sc0710_dev *dev)
 			if (atomic_read(&ch->streaming_refcount) <= 0)
 				continue;
 			mutex_lock(&ch->lock);
-			mod_timer(&ch->timeout, jiffies + VBUF_TIMEOUT);
+			mod_delayed_work(system_unbound_wq, &ch->timeout, VBUF_TIMEOUT);
 			mutex_unlock(&ch->lock);
 		}
 

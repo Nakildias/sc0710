@@ -460,7 +460,7 @@ struct sc0710_dma_channel
 	/* Buffering */
 	spinlock_t                   v4l2_capture_list_lock;
 	struct list_head             v4l2_capture_list;
-	struct timer_list            timeout;
+	struct delayed_work          timeout;
 	u32                          videousers;
 	u32                          frame_sequence;
 	u32                          skip_next_frames;

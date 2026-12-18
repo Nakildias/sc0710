@@ -1282,7 +1282,7 @@ static void sc0710_finidev(struct pci_dev *pci_dev)
 	mutex_lock(&dev->signalMutex);
 	mutex_unlock(&dev->signalMutex);
 
-	/* Shut the frame timers down and wake blocked buffer waiters. */
+	/* Disable the frame work and wake blocked buffer waiters. */
 	for (i = 0; i < SC0710_MAX_CHANNELS; i++) {
 		struct sc0710_dma_channel *ch = &dev->channel[i];
 
