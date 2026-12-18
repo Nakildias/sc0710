@@ -1716,6 +1716,29 @@ static void sc0710_buf_queue(struct vb2_buffer *vb)
 	spin_unlock_irqrestore(&client->buffer_lock, flags);
 }
 
+static unsigned long sc0710_placeholder_delay(struct sc0710_dev *dev)
+{
+	const struct sc0710_format *rate_fmt = READ_ONCE(dev->fmt);
+
+	if (!rate_fmt)
+		rate_fmt = dev->last_fmt ? dev->last_fmt :
+			sc0710_get_default_format();
+	return sc0710_placeholder_interval(rate_fmt);
+}
+
+/* The placeholder work fills buffers it has detached from a client's list
+ * with no lock held. A client clears streaming under client_list_lock, so
+ * no later pass picks it, then calls this to wait out a pass that may still
+ * hold one of its buffers before returning them to vb2. The cancel drops
+ * the next pass for every client, so re-arm it while others still stream. */
+static void sc0710_placeholder_sync(struct sc0710_dma_channel *ch, bool rearm)
+{
+	cancel_delayed_work_sync(&ch->timeout);
+	if (rearm)
+		mod_delayed_work(system_unbound_wq, &ch->timeout,
+			sc0710_placeholder_delay(ch->dev));
+}
+
 /* Unwind a failed STREAMON: undo the streaming markers and hand every
  * queued buffer back to vb2 (the start_streaming failure contract). */
 static void sc0710_start_streaming_unwind(struct sc0710_dma_channel *ch,
@@ -1724,8 +1747,11 @@ static void sc0710_start_streaming_unwind(struct sc0710_dma_channel *ch,
 	struct sc0710_buffer *buf, *tmp;
 	unsigned long flags;
 
+	spin_lock_irqsave(&ch->client_list_lock, flags);
 	client->streaming = false;
-	atomic_dec(&ch->streaming_refcount);
+	spin_unlock_irqrestore(&ch->client_list_lock, flags);
+	sc0710_placeholder_sync(ch,
+		atomic_dec_return(&ch->streaming_refcount) > 0);
 
 	spin_lock_irqsave(&client->buffer_lock, flags);
 	list_for_each_entry_safe(buf, tmp, &client->buffer_list, list) {
@@ -1740,6 +1766,7 @@ static int sc0710_start_streaming(struct vb2_queue *q, unsigned int count)
 	struct sc0710_client *client = vb2_get_drv_priv(q);
 	struct sc0710_dma_channel *ch = client->fh->ch;
 	struct sc0710_dev *dev = ch->dev;
+	unsigned long flags;
 	int refcount;
 	int ret;
 
@@ -1769,8 +1796,10 @@ static int sc0710_start_streaming(struct vb2_queue *q, unsigned int count)
 			__func__, sw, sh, sfs);
 	}
 
-	/* Mark this client as streaming */
+	/* Mark this client as streaming (see sc0710_placeholder_sync) */
+	spin_lock_irqsave(&ch->client_list_lock, flags);
 	client->streaming = true;
+	spin_unlock_irqrestore(&ch->client_list_lock, flags);
 
 	/* Increment streaming reference count */
 	refcount = atomic_inc_return(&ch->streaming_refcount);
@@ -1826,13 +1855,8 @@ static int sc0710_start_streaming(struct vb2_queue *q, unsigned int count)
 			 READ_ONCE(dev->clp_input[client->input].locked)) :
 			READ_ONCE(dev->fmt) != NULL;
 
-		const struct sc0710_format *rate_fmt = READ_ONCE(dev->fmt);
-
-		if (!rate_fmt)
-			rate_fmt = dev->last_fmt ? dev->last_fmt :
-				sc0710_get_default_format();
 		mod_delayed_work(system_unbound_wq, &ch->timeout,
-			live ? VBUF_TIMEOUT : sc0710_placeholder_interval(rate_fmt));
+			live ? VBUF_TIMEOUT : sc0710_placeholder_delay(dev));
 	}
 
 	return 0;
@@ -1849,8 +1873,10 @@ static void sc0710_stop_streaming(struct vb2_queue *q)
 
 	dprintk(1, "%s()\n", __func__);
 
-	/* Mark this client as not streaming */
+	/* Mark this client as not streaming (see sc0710_placeholder_sync) */
+	spin_lock_irqsave(&ch->client_list_lock, flags);
 	client->streaming = false;
+	spin_unlock_irqrestore(&ch->client_list_lock, flags);
 
 	/* Decrement streaming reference count */
 	refcount = atomic_dec_return(&ch->streaming_refcount);
@@ -1890,6 +1916,11 @@ static void sc0710_stop_streaming(struct vb2_queue *q)
 			cancel_delayed_work_sync(&ch->timeout);
 		mutex_unlock(&dev->kthread_dma_lock);
 	}
+	/* Not the last client: the work keeps serving the others, so this
+	 * wait needs no ordering against service re-arms and runs outside
+	 * kthread_dma_lock. */
+	if (refcount > 0)
+		sc0710_placeholder_sync(ch, true);
 
 	/* Release all active buffers for this client */
 	spin_lock_irqsave(&client->buffer_lock, flags);
