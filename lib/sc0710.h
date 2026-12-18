@@ -379,6 +379,16 @@ struct sc0710_client {
 	u32                      stream_height;
 	u32                      stream_framesize;
 
+	/* YUYV placeholder frame scaled for this client, keyed by geometry,
+	 * fill mode and the picture fill_frame draws for it (colorbars, status
+	 * art, or black without art). Only the placeholder work touches
+	 * it while the client streams; freed once it has stopped. */
+	u8                      *status_cache;
+	u32                      status_cache_w;
+	u32                      status_cache_h;
+	int                      status_cache_mode;
+	int                      status_cache_images;
+
 	/* Per-client VB2 queue for multi-app support; q->lock is the node's
 	 * ioctl mutex (ch->v4l2_lock), shared by all clients of the channel. */
 	struct vb2_queue         vb2_queue;

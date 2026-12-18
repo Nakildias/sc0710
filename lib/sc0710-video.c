@@ -1752,6 +1752,8 @@ static void sc0710_start_streaming_unwind(struct sc0710_dma_channel *ch,
 	spin_unlock_irqrestore(&ch->client_list_lock, flags);
 	sc0710_placeholder_sync(ch,
 		atomic_dec_return(&ch->streaming_refcount) > 0);
+	vfree(client->status_cache);
+	client->status_cache = NULL;
 
 	spin_lock_irqsave(&client->buffer_lock, flags);
 	list_for_each_entry_safe(buf, tmp, &client->buffer_list, list) {
@@ -1921,6 +1923,8 @@ static void sc0710_stop_streaming(struct vb2_queue *q)
 	 * kthread_dma_lock. */
 	if (refcount > 0)
 		sc0710_placeholder_sync(ch, true);
+	vfree(client->status_cache);
+	client->status_cache = NULL;
 
 	/* Release all active buffers for this client */
 	spin_lock_irqsave(&client->buffer_lock, flags);
@@ -2384,6 +2388,53 @@ static const struct v4l2_ioctl_ops cobalt_ioctl_empty_ops = {
 #endif
 };
 
+/* Scale the status frame into the client's cache only when its key
+ * changes, then copy it out in chunks with reschedule points between them,
+ * so a 4K frame doesn't hog the CPU on a non-preemptible kernel either. */
+static void sc0710_fill_status_yuyv(struct sc0710_dma_channel *ch,
+	struct sc0710_client *client, u8 *dst, u32 w, u32 h, int fillmode)
+{
+	const u8 *art = fillmode == FILL_MODE_NOSIGNAL ?
+		READ_ONCE(nosignal_frame_buffer) :
+		READ_ONCE(nodevice_frame_buffer);
+	/* fill_frame draws colorbars, the status art, or black when the art
+	 * was never generated: key on which one it is going to draw. */
+	int images = READ_ONCE(use_status_images) ? (art ? 2 : 1) : 0;
+	size_t len = (size_t)w * 2 * h;
+	size_t off, n;
+
+	if (!len)
+		return;
+
+	if (client->status_cache &&
+	    (client->status_cache_w != w || client->status_cache_h != h)) {
+		vfree(client->status_cache);
+		client->status_cache = NULL;
+	}
+	if (!client->status_cache) {
+		client->status_cache = vmalloc(len);
+		client->status_cache_w = w;
+		client->status_cache_h = h;
+		client->status_cache_mode = -1;
+	}
+	if (!client->status_cache) {
+		fill_frame(ch, dst, w, h, fillmode);
+		return;
+	}
+
+	if (client->status_cache_mode != fillmode ||
+	    client->status_cache_images != images) {
+		fill_frame(ch, client->status_cache, w, h, fillmode);
+		client->status_cache_mode = fillmode;
+		client->status_cache_images = images;
+	}
+	for (off = 0; off < len; off += n) {
+		n = min_t(size_t, len - off, SZ_256K);
+		memcpy(dst + off, client->status_cache + off, n);
+		cond_resched();
+	}
+}
+
 /* Fill one placeholder frame into a buffer the work has detached from
  * its client's list. Runs with no lock held. */
 static void sc0710_fill_placeholder(struct sc0710_dma_channel *ch,
@@ -2456,7 +2507,8 @@ static void sc0710_fill_placeholder(struct sc0710_dma_channel *ch,
 			fill_fs = fill_w * 2 * fill_h;
 		}
 
-		fill_frame(ch, dst, fill_w, fill_h, fillmode);
+		sc0710_fill_status_yuyv(ch, client, dst, fill_w, fill_h,
+			fillmode);
 		vb2_set_plane_payload(&buf->vb.vb2_buf, 0, fill_fs);
 	}
 }
