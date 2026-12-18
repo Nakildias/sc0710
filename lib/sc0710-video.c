@@ -2384,6 +2384,83 @@ static const struct v4l2_ioctl_ops cobalt_ioctl_empty_ops = {
 #endif
 };
 
+/* Fill one placeholder frame into a buffer the work has detached from
+ * its client's list. Runs with no lock held. */
+static void sc0710_fill_placeholder(struct sc0710_dma_channel *ch,
+	struct sc0710_buffer *buf, const struct sc0710_format *fmt,
+	u32 eff_w, u32 eff_h, u32 eff_fs)
+{
+	struct sc0710_dev *dev = ch->dev;
+	struct sc0710_client *client = vb2_get_drv_priv(buf->vb.vb2_buf.vb2_queue);
+	u8 *dst = vb2_plane_vaddr(&buf->vb.vb2_buf, 0);
+	unsigned long buf_sz = vb2_plane_size(&buf->vb.vb2_buf, 0);
+	u32 fill_w = eff_w, fill_h = eff_h, fill_fs = eff_fs;
+
+	if (dev->board == SC0710_BOARD_ELGATO_CAMLINK_PRO) {
+		sc0710_get_effective_size(dev, fmt, client->input,
+			&fill_w, &fill_h, &fill_fs);
+		bool cable = client->input < SC0710_CLP_INPUTS ?
+			READ_ONCE(dev->clp_input[client->input].cable_connected) :
+			READ_ONCE(dev->cable_connected);
+		const u8 *img = cable ?
+			nosignal_frame_buffer :
+			nodevice_frame_buffer;
+
+		if (fill_w == SC0710_CLP_WIDTH)
+			sc0710_clp_fill_status_nv12(dst, buf_sz, img);
+		else if (fill_w == SC0710_CLP_HD_WIDTH)
+			sc0710_clp_fill_status_hd_nv12(dst, buf_sz, img);
+		else if (buf_sz >= fill_fs) {
+			size_t luma = (size_t)fill_w * fill_h;
+
+			memset(dst, 0x10, luma);
+			memset(dst + luma, 0x80, fill_fs - luma);
+		}
+		vb2_set_plane_payload(&buf->vb.vb2_buf, 0,
+			buf_sz >= fill_fs ? fill_fs : 0);
+	} else if (dev->pixfmt->p010) {
+		if (fill_fs > buf_sz)
+			fill_fs = buf_sz;
+		sc0710_fill_black_p010(dst, fill_w, fill_h, fill_fs);
+		vb2_set_plane_payload(&buf->vb.vb2_buf, 0, fill_fs);
+	} else if (dev->pixfmt->rgb) {
+		/* The pattern renderer and the dims
+		 * fallbacks below are YUYV-only;
+		 * RGB black is all zeros. */
+		if (fill_fs > buf_sz)
+			fill_fs = buf_sz;
+		memset(dst, 0, fill_fs);
+		vb2_set_plane_payload(&buf->vb.vb2_buf, 0, fill_fs);
+	} else {
+		int fillmode = dev->cable_connected ?
+			FILL_MODE_NOSIGNAL : FILL_MODE_NODEVICE;
+
+		/* Clamp to buffer capacity to prevent
+		 * overflow when the detected format is
+		 * larger than what the client allocated
+		 * (e.g. 4K placeholder into 1080p buffer).
+		 */
+		if (fill_fs > buf_sz && fill_w && fill_h) {
+			sc0710_guess_dims_from_framesize((u32)buf_sz,
+						&fill_w, &fill_h);
+			fill_fs = fill_w * 2 * fill_h;
+		}
+		if (fill_fs > buf_sz) {
+			/* Last resort: the largest
+			 * 1920-wide strip that fits.
+			 * Never write a hardcoded
+			 * geometry past the client's
+			 * buffer. */
+			fill_w = 1920;
+			fill_h = min_t(u32, 1080, buf_sz / (1920 * 2));
+			fill_fs = fill_w * 2 * fill_h;
+		}
+
+		fill_frame(ch, dst, fill_w, fill_h, fillmode);
+		vb2_set_plane_payload(&buf->vb.vb2_buf, 0, fill_fs);
+	}
+}
+
 /* Runs on system_unbound_wq and is cancelled synchronously with
  * kthread_dma_lock and ch->lock held, so it must never take a mutex. */
 static void sc0710_vid_timeout(struct work_struct *work)
@@ -2392,11 +2469,12 @@ static void sc0710_vid_timeout(struct work_struct *work)
 		struct sc0710_dma_channel, timeout);
 	struct sc0710_dev *dev = ch->dev;
 	struct sc0710_client *client;
+	struct sc0710_buffer *buf, *tmp;
+	LIST_HEAD(detached);
 	const struct sc0710_format *fmt;
 	const struct sc0710_format *live_fmt;
 	unsigned long flags, buf_flags;
 	int any_streaming = 0;
-	int delivered = 0;
 	int dma_active;
 	u32 live_w = 0, live_h = 0;
 	u32 eff_w, eff_h, eff_fs;
@@ -2426,11 +2504,12 @@ static void sc0710_vid_timeout(struct work_struct *work)
 
 	dprintk(0, "%s(ch#%d) - delivering placeholder frames\n", __func__, ch->nr);
 
+	/* Only pick the buffers under the locks; the fill runs after they are
+	 * dropped. A detached buffer stays vb2-active and driver-owned, and
+	 * stop_streaming waits for this work before returning a client's
+	 * buffers, so neither the buffer nor its client can go away here. */
 	spin_lock_irqsave(&ch->client_list_lock, flags);
 	list_for_each_entry(client, &ch->client_list, list) {
-		struct sc0710_buffer *buf;
-		u8 *dst;
-
 		if (!client->streaming)
 			continue;
 
@@ -2455,95 +2534,27 @@ static void sc0710_vid_timeout(struct work_struct *work)
 		if (!list_empty(&client->buffer_list)) {
 			buf = list_first_entry(&client->buffer_list, struct sc0710_buffer, list);
 
-			dst = vb2_plane_vaddr(&buf->vb.vb2_buf, 0);
-			if (!dst) {
+			if (!vb2_plane_vaddr(&buf->vb.vb2_buf, 0)) {
 				if (sc0710_debug_mode)
 					printk_ratelimited(KERN_ERR "%s: vb2_plane_vaddr returned NULL\n", dev->name);
-				spin_unlock_irqrestore(&client->buffer_lock, buf_flags);
-				continue;
+			} else {
+				buf->vb.sequence = ch->frame_sequence;
+				list_move_tail(&buf->list, &detached);
 			}
-
-			if (dst) {
-				unsigned long buf_sz = vb2_plane_size(&buf->vb.vb2_buf, 0);
-				u32 fill_w = eff_w, fill_h = eff_h, fill_fs = eff_fs;
-
-				if (dev->board == SC0710_BOARD_ELGATO_CAMLINK_PRO) {
-					sc0710_get_effective_size(dev, fmt, client->input,
-						&fill_w, &fill_h, &fill_fs);
-					bool cable = client->input < SC0710_CLP_INPUTS ?
-						READ_ONCE(dev->clp_input[client->input].cable_connected) :
-						READ_ONCE(dev->cable_connected);
-					const u8 *img = cable ?
-						nosignal_frame_buffer :
-						nodevice_frame_buffer;
-
-					if (fill_w == SC0710_CLP_WIDTH)
-						sc0710_clp_fill_status_nv12(dst, buf_sz, img);
-					else if (fill_w == SC0710_CLP_HD_WIDTH)
-						sc0710_clp_fill_status_hd_nv12(dst, buf_sz, img);
-					else if (buf_sz >= fill_fs) {
-						size_t luma = (size_t)fill_w * fill_h;
-
-						memset(dst, 0x10, luma);
-						memset(dst + luma, 0x80, fill_fs - luma);
-					}
-					vb2_set_plane_payload(&buf->vb.vb2_buf, 0,
-						buf_sz >= fill_fs ? fill_fs : 0);
-				} else if (dev->pixfmt->p010) {
-					if (fill_fs > buf_sz)
-						fill_fs = buf_sz;
-					sc0710_fill_black_p010(dst, fill_w, fill_h, fill_fs);
-					vb2_set_plane_payload(&buf->vb.vb2_buf, 0, fill_fs);
-				} else if (dev->pixfmt->rgb) {
-					/* The pattern renderer and the dims
-					 * fallbacks below are YUYV-only;
-					 * RGB black is all zeros. */
-					if (fill_fs > buf_sz)
-						fill_fs = buf_sz;
-					memset(dst, 0, fill_fs);
-					vb2_set_plane_payload(&buf->vb.vb2_buf, 0, fill_fs);
-				} else {
-					int fillmode = dev->cable_connected ?
-						FILL_MODE_NOSIGNAL : FILL_MODE_NODEVICE;
-
-					/* Clamp to buffer capacity to prevent
-					 * overflow when the detected format is
-					 * larger than what the client allocated
-					 * (e.g. 4K placeholder into 1080p buffer).
-					 */
-					if (fill_fs > buf_sz && fill_w && fill_h) {
-						sc0710_guess_dims_from_framesize((u32)buf_sz,
-									&fill_w, &fill_h);
-						fill_fs = fill_w * 2 * fill_h;
-					}
-					if (fill_fs > buf_sz) {
-						/* Last resort: the largest
-						 * 1920-wide strip that fits.
-						 * Never write a hardcoded
-						 * geometry past the client's
-						 * buffer. */
-						fill_w = 1920;
-						fill_h = min_t(u32, 1080, buf_sz / (1920 * 2));
-						fill_fs = fill_w * 2 * fill_h;
-					}
-
-					fill_frame(ch, dst, fill_w, fill_h, fillmode);
-					vb2_set_plane_payload(&buf->vb.vb2_buf, 0, fill_fs);
-				}
-			}
-
-			buf->vb.vb2_buf.timestamp = ktime_get_ns();
-			buf->vb.sequence = ch->frame_sequence;
-			list_del(&buf->list);
-			vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
-			delivered = 1;
 		}
 
 		spin_unlock_irqrestore(&client->buffer_lock, buf_flags);
 	}
-	if (delivered)
+	if (!list_empty(&detached))
 		ch->frame_sequence++;
 	spin_unlock_irqrestore(&ch->client_list_lock, flags);
+
+	list_for_each_entry_safe(buf, tmp, &detached, list) {
+		list_del(&buf->list);
+		sc0710_fill_placeholder(ch, buf, fmt, eff_w, eff_h, eff_fs);
+		buf->vb.vb2_buf.timestamp = ktime_get_ns();
+		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	}
 
 	/* Re-set the buffer timeout if any clients are still streaming */
 	if (any_streaming)

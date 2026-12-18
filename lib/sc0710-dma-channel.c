@@ -421,8 +421,10 @@ static void sc0710_clp_broadcast_frame(struct sc0710_dma_channel *ch,
 	}
 	spin_unlock_irqrestore(&ch->client_list_lock, flags);
 
-	if (delivered || !delayed_work_pending(&ch->timeout))
+	if (delivered)
 		mod_delayed_work(system_unbound_wq, &ch->timeout, VBUF_TIMEOUT);
+	else
+		queue_delayed_work(system_unbound_wq, &ch->timeout, VBUF_TIMEOUT);
 }
 
 /* Does any streaming client of this input hold buffers of the given size? */
@@ -1225,9 +1227,13 @@ static void sc0710_dma_dequeue_video(struct sc0710_dma_channel *ch,
 	 * left alone, so it runs and keeps those clients fed with
 	 * placeholders until they renegotiate (the timeout handler skips the
 	 * live-resolution clients and re-arms itself). An idle work item (the
-	 * resync stop cancels it) is still re-armed. */
-	if ((delivered && !stale_clients) || !delayed_work_pending(&ch->timeout))
+	 * resync stop cancels it) is still re-armed, but queue_delayed_work
+	 * never overrides a pending deadline, such as the one a placeholder
+	 * pass sets while this frame is being delivered. */
+	if (delivered && !stale_clients)
 		mod_delayed_work(system_unbound_wq, &ch->timeout, VBUF_TIMEOUT);
+	else
+		queue_delayed_work(system_unbound_wq, &ch->timeout, VBUF_TIMEOUT);
 }
 
 
