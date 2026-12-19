@@ -223,11 +223,7 @@ MODULE_PARM_DESC(use_status_images, "Show status images (1) or colorbars (0)");
                 printk(KERN_DEBUG "%s: " fmt, dev->name, ## arg);\
         } while (0)
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4,14,0)
-static void sc0710_vid_timeout(unsigned long data);
-#else
-static void sc0710_vid_timeout(struct timer_list *t);
-#endif
+static void sc0710_vid_timeout(struct work_struct *work);
 
 const char *sc0710_colorimetry_ascii(enum sc0710_colorimetry_e val)
 {
@@ -475,8 +471,8 @@ static void fill_frame_from_image(unsigned char *dest_frame,
 		return;
 	}
 
-	/* Placeholders now go out at a fraction of the frame rate from timer
-	 * context, so skip the per-pixel scaler when rows can be copied whole
+	/* Placeholders now go out at a fraction of the frame rate from the
+	 * placeholder work, so skip the per-pixel scaler when rows can be copied whole
 	 * (the 1920-wide status art into a 1920-wide buffer). */
 	if (dest_width == src_width) {
 		for (dest_y = 0; dest_y < dest_height; dest_y++)
@@ -598,7 +594,7 @@ static void generate_status_frames_if_needed(struct sc0710_dev *dev)
 	mutex_lock(&status_frames_lock);
 	if (!status_frames_generated) {
 		/* Build both frames completely before publishing the pointers: the
-		 * timer path reads them without the lock, so a half-drawn frame or
+		 * placeholder work reads them without the lock, so a half-drawn frame or
 		 * error-path vfree must never be visible through them. */
 		nosignal = vmalloc(frame_size);
 		nodevice = vmalloc(frame_size);
@@ -622,7 +618,7 @@ static void generate_status_frames_if_needed(struct sc0710_dev *dev)
 		goto out;
 
 	/* Cache the NV12 conversions once. Rebuilding three or four status
-	 * pictures in the timer callback can otherwise starve the polling DMA
+	 * pictures in the placeholder work can otherwise starve the polling DMA
 	 * service long enough for the hardware ring to overrun. */
 	ns_hd = vmalloc(SC0710_CLP_HD_SIZEIMAGE);
 	nd_hd = vmalloc(SC0710_CLP_HD_SIZEIMAGE);
@@ -649,8 +645,8 @@ out:
 	mutex_unlock(&status_frames_lock);
 }
 
-/* Called at module exit, after every device (and so every timer that could
- * read these) is gone. */
+/* Called at module exit, after every device (and so every placeholder work
+ * that could read these) is gone. */
 void sc0710_video_free_status_frames(void)
 {
 	mutex_lock(&status_frames_lock);
@@ -1694,8 +1690,8 @@ static int sc0710_buf_prepare(struct vb2_buffer *vb)
 
 		/* Map the kernel view now, in process context: the copy
 		 * fallback and placeholder paths read the vaddr under
-		 * spinlocks/timer context, where dma-sg's lazy first
-		 * mapping must not happen. */
+		 * spinlocks, where dma-sg's lazy first mapping must not
+		 * happen. */
 		if (!vb2_plane_vaddr(vb, 0))
 			return -ENOMEM;
 	}
@@ -1720,6 +1716,29 @@ static void sc0710_buf_queue(struct vb2_buffer *vb)
 	spin_unlock_irqrestore(&client->buffer_lock, flags);
 }
 
+static unsigned long sc0710_placeholder_delay(struct sc0710_dev *dev)
+{
+	const struct sc0710_format *rate_fmt = READ_ONCE(dev->fmt);
+
+	if (!rate_fmt)
+		rate_fmt = dev->last_fmt ? dev->last_fmt :
+			sc0710_get_default_format();
+	return sc0710_placeholder_interval(rate_fmt);
+}
+
+/* The placeholder work fills buffers it has detached from a client's list
+ * with no lock held. A client clears streaming under client_list_lock, so
+ * no later pass picks it, then calls this to wait out a pass that may still
+ * hold one of its buffers before returning them to vb2. The cancel drops
+ * the next pass for every client, so re-arm it while others still stream. */
+static void sc0710_placeholder_sync(struct sc0710_dma_channel *ch, bool rearm)
+{
+	cancel_delayed_work_sync(&ch->timeout);
+	if (rearm)
+		mod_delayed_work(system_unbound_wq, &ch->timeout,
+			sc0710_placeholder_delay(ch->dev));
+}
+
 /* Unwind a failed STREAMON: undo the streaming markers and hand every
  * queued buffer back to vb2 (the start_streaming failure contract). */
 static void sc0710_start_streaming_unwind(struct sc0710_dma_channel *ch,
@@ -1728,8 +1747,13 @@ static void sc0710_start_streaming_unwind(struct sc0710_dma_channel *ch,
 	struct sc0710_buffer *buf, *tmp;
 	unsigned long flags;
 
+	spin_lock_irqsave(&ch->client_list_lock, flags);
 	client->streaming = false;
-	atomic_dec(&ch->streaming_refcount);
+	spin_unlock_irqrestore(&ch->client_list_lock, flags);
+	sc0710_placeholder_sync(ch,
+		atomic_dec_return(&ch->streaming_refcount) > 0);
+	vfree(client->status_cache);
+	client->status_cache = NULL;
 
 	spin_lock_irqsave(&client->buffer_lock, flags);
 	list_for_each_entry_safe(buf, tmp, &client->buffer_list, list) {
@@ -1744,6 +1768,7 @@ static int sc0710_start_streaming(struct vb2_queue *q, unsigned int count)
 	struct sc0710_client *client = vb2_get_drv_priv(q);
 	struct sc0710_dma_channel *ch = client->fh->ch;
 	struct sc0710_dev *dev = ch->dev;
+	unsigned long flags;
 	int refcount;
 	int ret;
 
@@ -1773,8 +1798,10 @@ static int sc0710_start_streaming(struct vb2_queue *q, unsigned int count)
 			__func__, sw, sh, sfs);
 	}
 
-	/* Mark this client as streaming */
+	/* Mark this client as streaming (see sc0710_placeholder_sync) */
+	spin_lock_irqsave(&ch->client_list_lock, flags);
 	client->streaming = true;
+	spin_unlock_irqrestore(&ch->client_list_lock, flags);
 
 	/* Increment streaming reference count */
 	refcount = atomic_inc_return(&ch->streaming_refcount);
@@ -1820,7 +1847,7 @@ static int sc0710_start_streaming(struct vb2_queue *q, unsigned int count)
 		dprintk(1, "%s() No signal - will deliver placeholder frames\n", __func__);
 	}
 
-	/* Start timer for delivering frames (real or placeholder). With no
+	/* Start the work for delivering frames (real or placeholder). With no
 	 * signal the first placeholder goes out almost at once, so the client
 	 * has a frame before its own watchdog fires; with a live signal the
 	 * first real frame arrives well inside the normal timeout. */
@@ -1830,13 +1857,8 @@ static int sc0710_start_streaming(struct vb2_queue *q, unsigned int count)
 			 READ_ONCE(dev->clp_input[client->input].locked)) :
 			READ_ONCE(dev->fmt) != NULL;
 
-		const struct sc0710_format *rate_fmt = READ_ONCE(dev->fmt);
-
-		if (!rate_fmt)
-			rate_fmt = dev->last_fmt ? dev->last_fmt :
-				sc0710_get_default_format();
-		mod_timer(&ch->timeout, jiffies + (live ? VBUF_TIMEOUT :
-			sc0710_placeholder_interval(rate_fmt)));
+		mod_delayed_work(system_unbound_wq, &ch->timeout,
+			live ? VBUF_TIMEOUT : sc0710_placeholder_delay(dev));
 	}
 
 	return 0;
@@ -1853,8 +1875,10 @@ static void sc0710_stop_streaming(struct vb2_queue *q)
 
 	dprintk(1, "%s()\n", __func__);
 
-	/* Mark this client as not streaming */
+	/* Mark this client as not streaming (see sc0710_placeholder_sync) */
+	spin_lock_irqsave(&ch->client_list_lock, flags);
 	client->streaming = false;
+	spin_unlock_irqrestore(&ch->client_list_lock, flags);
 
 	/* Decrement streaming reference count */
 	refcount = atomic_dec_return(&ch->streaming_refcount);
@@ -1868,8 +1892,8 @@ static void sc0710_stop_streaming(struct vb2_queue *q)
 	 * kthread_dma_lock serializes against an in-flight resync, whose
 	 * client snapshot would otherwise go stale here and restart DMA with
 	 * no clients left.  Stop the channels first (serialized against the
-	 * service thread via ch->lock), then delete the timer, so a service
-	 * pass can't re-arm the timer after timer_delete_sync(). */
+	 * service thread via ch->lock), then cancel the work, so a service
+	 * pass can't re-arm it after cancel_delayed_work_sync(). */
 	if (refcount <= 0 || dev->board == SC0710_BOARD_ELGATO_CAMLINK_PRO) {
 		mutex_lock(&dev->kthread_dma_lock);
 		if (refcount <= 0)
@@ -1891,9 +1915,16 @@ static void sc0710_stop_streaming(struct vb2_queue *q)
 				sc0710_dma_channel_untarget_all(ch);
 		}
 		if (refcount <= 0)
-			timer_delete_sync(&ch->timeout);
+			cancel_delayed_work_sync(&ch->timeout);
 		mutex_unlock(&dev->kthread_dma_lock);
 	}
+	/* Not the last client: the work keeps serving the others, so this
+	 * wait needs no ordering against service re-arms and runs outside
+	 * kthread_dma_lock. */
+	if (refcount > 0)
+		sc0710_placeholder_sync(ch, true);
+	vfree(client->status_cache);
+	client->status_cache = NULL;
 
 	/* Release all active buffers for this client */
 	spin_lock_irqsave(&client->buffer_lock, flags);
@@ -2357,22 +2388,145 @@ static const struct v4l2_ioctl_ops cobalt_ioctl_empty_ops = {
 #endif
 };
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4,14,0)
-static void sc0710_vid_timeout(unsigned long data)
+/* Scale the status frame into the client's cache only when its key
+ * changes, then copy it out in chunks with reschedule points between them,
+ * so a 4K frame doesn't hog the CPU on a non-preemptible kernel either. */
+static void sc0710_fill_status_yuyv(struct sc0710_dma_channel *ch,
+	struct sc0710_client *client, u8 *dst, u32 w, u32 h, int fillmode)
 {
-	struct sc0710_dma_channel *ch = (struct sc0710_dma_channel *)data;
-#else
-static void sc0710_vid_timeout(struct timer_list *t)
+	const u8 *art = fillmode == FILL_MODE_NOSIGNAL ?
+		READ_ONCE(nosignal_frame_buffer) :
+		READ_ONCE(nodevice_frame_buffer);
+	/* fill_frame draws colorbars, the status art, or black when the art
+	 * was never generated: key on which one it is going to draw. */
+	int images = READ_ONCE(use_status_images) ? (art ? 2 : 1) : 0;
+	size_t len = (size_t)w * 2 * h;
+	size_t off, n;
+
+	if (!len)
+		return;
+
+	if (client->status_cache &&
+	    (client->status_cache_w != w || client->status_cache_h != h)) {
+		vfree(client->status_cache);
+		client->status_cache = NULL;
+	}
+	if (!client->status_cache) {
+		client->status_cache = vmalloc(len);
+		client->status_cache_w = w;
+		client->status_cache_h = h;
+		client->status_cache_mode = -1;
+	}
+	if (!client->status_cache) {
+		fill_frame(ch, dst, w, h, fillmode);
+		return;
+	}
+
+	if (client->status_cache_mode != fillmode ||
+	    client->status_cache_images != images) {
+		fill_frame(ch, client->status_cache, w, h, fillmode);
+		client->status_cache_mode = fillmode;
+		client->status_cache_images = images;
+	}
+	for (off = 0; off < len; off += n) {
+		n = min_t(size_t, len - off, SZ_256K);
+		memcpy(dst + off, client->status_cache + off, n);
+		cond_resched();
+	}
+}
+
+/* Fill one placeholder frame into a buffer the work has detached from
+ * its client's list. Runs with no lock held. */
+static void sc0710_fill_placeholder(struct sc0710_dma_channel *ch,
+	struct sc0710_buffer *buf, const struct sc0710_format *fmt,
+	u32 eff_w, u32 eff_h, u32 eff_fs)
 {
-	struct sc0710_dma_channel *ch = container_of(t, struct sc0710_dma_channel, timeout);
-#endif
+	struct sc0710_dev *dev = ch->dev;
+	struct sc0710_client *client = vb2_get_drv_priv(buf->vb.vb2_buf.vb2_queue);
+	u8 *dst = vb2_plane_vaddr(&buf->vb.vb2_buf, 0);
+	unsigned long buf_sz = vb2_plane_size(&buf->vb.vb2_buf, 0);
+	u32 fill_w = eff_w, fill_h = eff_h, fill_fs = eff_fs;
+
+	if (dev->board == SC0710_BOARD_ELGATO_CAMLINK_PRO) {
+		sc0710_get_effective_size(dev, fmt, client->input,
+			&fill_w, &fill_h, &fill_fs);
+		bool cable = client->input < SC0710_CLP_INPUTS ?
+			READ_ONCE(dev->clp_input[client->input].cable_connected) :
+			READ_ONCE(dev->cable_connected);
+		const u8 *img = cable ?
+			nosignal_frame_buffer :
+			nodevice_frame_buffer;
+
+		if (fill_w == SC0710_CLP_WIDTH)
+			sc0710_clp_fill_status_nv12(dst, buf_sz, img);
+		else if (fill_w == SC0710_CLP_HD_WIDTH)
+			sc0710_clp_fill_status_hd_nv12(dst, buf_sz, img);
+		else if (buf_sz >= fill_fs) {
+			size_t luma = (size_t)fill_w * fill_h;
+
+			memset(dst, 0x10, luma);
+			memset(dst + luma, 0x80, fill_fs - luma);
+		}
+		vb2_set_plane_payload(&buf->vb.vb2_buf, 0,
+			buf_sz >= fill_fs ? fill_fs : 0);
+	} else if (dev->pixfmt->p010) {
+		if (fill_fs > buf_sz)
+			fill_fs = buf_sz;
+		sc0710_fill_black_p010(dst, fill_w, fill_h, fill_fs);
+		vb2_set_plane_payload(&buf->vb.vb2_buf, 0, fill_fs);
+	} else if (dev->pixfmt->rgb) {
+		/* The pattern renderer and the dims
+		 * fallbacks below are YUYV-only;
+		 * RGB black is all zeros. */
+		if (fill_fs > buf_sz)
+			fill_fs = buf_sz;
+		memset(dst, 0, fill_fs);
+		vb2_set_plane_payload(&buf->vb.vb2_buf, 0, fill_fs);
+	} else {
+		int fillmode = dev->cable_connected ?
+			FILL_MODE_NOSIGNAL : FILL_MODE_NODEVICE;
+
+		/* Clamp to buffer capacity to prevent
+		 * overflow when the detected format is
+		 * larger than what the client allocated
+		 * (e.g. 4K placeholder into 1080p buffer).
+		 */
+		if (fill_fs > buf_sz && fill_w && fill_h) {
+			sc0710_guess_dims_from_framesize((u32)buf_sz,
+						&fill_w, &fill_h);
+			fill_fs = fill_w * 2 * fill_h;
+		}
+		if (fill_fs > buf_sz) {
+			/* Last resort: the largest
+			 * 1920-wide strip that fits.
+			 * Never write a hardcoded
+			 * geometry past the client's
+			 * buffer. */
+			fill_w = 1920;
+			fill_h = min_t(u32, 1080, buf_sz / (1920 * 2));
+			fill_fs = fill_w * 2 * fill_h;
+		}
+
+		sc0710_fill_status_yuyv(ch, client, dst, fill_w, fill_h,
+			fillmode);
+		vb2_set_plane_payload(&buf->vb.vb2_buf, 0, fill_fs);
+	}
+}
+
+/* Runs on system_unbound_wq and is cancelled synchronously with
+ * kthread_dma_lock and ch->lock held, so it must never take a mutex. */
+static void sc0710_vid_timeout(struct work_struct *work)
+{
+	struct sc0710_dma_channel *ch = container_of(to_delayed_work(work),
+		struct sc0710_dma_channel, timeout);
 	struct sc0710_dev *dev = ch->dev;
 	struct sc0710_client *client;
+	struct sc0710_buffer *buf, *tmp;
+	LIST_HEAD(detached);
 	const struct sc0710_format *fmt;
 	const struct sc0710_format *live_fmt;
 	unsigned long flags, buf_flags;
 	int any_streaming = 0;
-	int delivered = 0;
 	int dma_active;
 	u32 live_w = 0, live_h = 0;
 	u32 eff_w, eff_h, eff_fs;
@@ -2402,11 +2556,12 @@ static void sc0710_vid_timeout(struct timer_list *t)
 
 	dprintk(0, "%s(ch#%d) - delivering placeholder frames\n", __func__, ch->nr);
 
+	/* Only pick the buffers under the locks; the fill runs after they are
+	 * dropped. A detached buffer stays vb2-active and driver-owned, and
+	 * stop_streaming waits for this work before returning a client's
+	 * buffers, so neither the buffer nor its client can go away here. */
 	spin_lock_irqsave(&ch->client_list_lock, flags);
 	list_for_each_entry(client, &ch->client_list, list) {
-		struct sc0710_buffer *buf;
-		u8 *dst;
-
 		if (!client->streaming)
 			continue;
 
@@ -2431,99 +2586,31 @@ static void sc0710_vid_timeout(struct timer_list *t)
 		if (!list_empty(&client->buffer_list)) {
 			buf = list_first_entry(&client->buffer_list, struct sc0710_buffer, list);
 
-			dst = vb2_plane_vaddr(&buf->vb.vb2_buf, 0);
-			if (!dst) {
+			if (!vb2_plane_vaddr(&buf->vb.vb2_buf, 0)) {
 				if (sc0710_debug_mode)
 					printk_ratelimited(KERN_ERR "%s: vb2_plane_vaddr returned NULL\n", dev->name);
-				spin_unlock_irqrestore(&client->buffer_lock, buf_flags);
-				continue;
+			} else {
+				buf->vb.sequence = ch->frame_sequence;
+				list_move_tail(&buf->list, &detached);
 			}
-
-			if (dst) {
-				unsigned long buf_sz = vb2_plane_size(&buf->vb.vb2_buf, 0);
-				u32 fill_w = eff_w, fill_h = eff_h, fill_fs = eff_fs;
-
-				if (dev->board == SC0710_BOARD_ELGATO_CAMLINK_PRO) {
-					sc0710_get_effective_size(dev, fmt, client->input,
-						&fill_w, &fill_h, &fill_fs);
-					bool cable = client->input < SC0710_CLP_INPUTS ?
-						READ_ONCE(dev->clp_input[client->input].cable_connected) :
-						READ_ONCE(dev->cable_connected);
-					const u8 *img = cable ?
-						nosignal_frame_buffer :
-						nodevice_frame_buffer;
-
-					if (fill_w == SC0710_CLP_WIDTH)
-						sc0710_clp_fill_status_nv12(dst, buf_sz, img);
-					else if (fill_w == SC0710_CLP_HD_WIDTH)
-						sc0710_clp_fill_status_hd_nv12(dst, buf_sz, img);
-					else if (buf_sz >= fill_fs) {
-						size_t luma = (size_t)fill_w * fill_h;
-
-						memset(dst, 0x10, luma);
-						memset(dst + luma, 0x80, fill_fs - luma);
-					}
-					vb2_set_plane_payload(&buf->vb.vb2_buf, 0,
-						buf_sz >= fill_fs ? fill_fs : 0);
-				} else if (dev->pixfmt->p010) {
-					if (fill_fs > buf_sz)
-						fill_fs = buf_sz;
-					sc0710_fill_black_p010(dst, fill_w, fill_h, fill_fs);
-					vb2_set_plane_payload(&buf->vb.vb2_buf, 0, fill_fs);
-				} else if (dev->pixfmt->rgb) {
-					/* The pattern renderer and the dims
-					 * fallbacks below are YUYV-only;
-					 * RGB black is all zeros. */
-					if (fill_fs > buf_sz)
-						fill_fs = buf_sz;
-					memset(dst, 0, fill_fs);
-					vb2_set_plane_payload(&buf->vb.vb2_buf, 0, fill_fs);
-				} else {
-					int fillmode = dev->cable_connected ?
-						FILL_MODE_NOSIGNAL : FILL_MODE_NODEVICE;
-
-					/* Clamp to buffer capacity to prevent
-					 * overflow when the detected format is
-					 * larger than what the client allocated
-					 * (e.g. 4K placeholder into 1080p buffer).
-					 */
-					if (fill_fs > buf_sz && fill_w && fill_h) {
-						sc0710_guess_dims_from_framesize((u32)buf_sz,
-									&fill_w, &fill_h);
-						fill_fs = fill_w * 2 * fill_h;
-					}
-					if (fill_fs > buf_sz) {
-						/* Last resort: the largest
-						 * 1920-wide strip that fits.
-						 * Never write a hardcoded
-						 * geometry past the client's
-						 * buffer. */
-						fill_w = 1920;
-						fill_h = min_t(u32, 1080, buf_sz / (1920 * 2));
-						fill_fs = fill_w * 2 * fill_h;
-					}
-
-					fill_frame(ch, dst, fill_w, fill_h, fillmode);
-					vb2_set_plane_payload(&buf->vb.vb2_buf, 0, fill_fs);
-				}
-			}
-
-			buf->vb.vb2_buf.timestamp = ktime_get_ns();
-			buf->vb.sequence = ch->frame_sequence;
-			list_del(&buf->list);
-			vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
-			delivered = 1;
 		}
 
 		spin_unlock_irqrestore(&client->buffer_lock, buf_flags);
 	}
-	if (delivered)
+	if (!list_empty(&detached))
 		ch->frame_sequence++;
 	spin_unlock_irqrestore(&ch->client_list_lock, flags);
 
+	list_for_each_entry_safe(buf, tmp, &detached, list) {
+		list_del(&buf->list);
+		sc0710_fill_placeholder(ch, buf, fmt, eff_w, eff_h, eff_fs);
+		buf->vb.vb2_buf.timestamp = ktime_get_ns();
+		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+	}
+
 	/* Re-set the buffer timeout if any clients are still streaming */
 	if (any_streaming)
-		mod_timer(&ch->timeout, jiffies +
+		mod_delayed_work(system_unbound_wq, &ch->timeout,
 			sc0710_placeholder_interval(live_fmt ? live_fmt : fmt));
 }
 
@@ -2575,8 +2662,8 @@ void sc0710_video_unregister(struct sc0710_dma_channel *ch)
 }
 
 /* Remove-path disconnect, after the node is unregistered and in-flight
- * ioctls drained: shut the frame timer down (later mod_timer calls are
- * silently ignored) and error the client queues so blocked DQBUF/poll/read
+ * ioctls drained: disable the frame work (later mod_delayed_work and
+ * cancel calls are no-ops) and error the client queues so blocked DQBUF/poll/read
  * waiters wake with -EIO - nothing will complete their buffers again. New
  * clients can't appear (open is refused once the node is unregistered). */
 void sc0710_video_disconnect(struct sc0710_dma_channel *ch)
@@ -2584,7 +2671,7 @@ void sc0710_video_disconnect(struct sc0710_dma_channel *ch)
 	struct sc0710_client *client;
 	unsigned long flags;
 
-	timer_shutdown_sync(&ch->timeout);
+	disable_delayed_work_sync(&ch->timeout);
 
 	spin_lock_irqsave(&ch->client_list_lock, flags);
 	list_for_each_entry(client, &ch->client_list, list)
@@ -2620,13 +2707,7 @@ int sc0710_video_register(struct sc0710_dma_channel *ch)
 
 	spin_lock_init(&ch->slock);
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4,14,0)
-	init_timer(&ch->timeout);
-	ch->timeout.function = sc0710_vid_timeout;
-	ch->timeout.data     = (unsigned long)ch;
-#else
-	timer_setup(&ch->timeout, sc0710_vid_timeout, 0);
-#endif
+	INIT_DELAYED_WORK(&ch->timeout, sc0710_vid_timeout);
 
 	/* The EDID source selector works on both supported boards: the MK2 MCU
 	 * speaks the same fn-call protocol with the same ack signatures,

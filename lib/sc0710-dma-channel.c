@@ -421,8 +421,10 @@ static void sc0710_clp_broadcast_frame(struct sc0710_dma_channel *ch,
 	}
 	spin_unlock_irqrestore(&ch->client_list_lock, flags);
 
-	if (delivered || !timer_pending(&ch->timeout))
-		mod_timer(&ch->timeout, jiffies + VBUF_TIMEOUT);
+	if (delivered)
+		mod_delayed_work(system_unbound_wq, &ch->timeout, VBUF_TIMEOUT);
+	else
+		queue_delayed_work(system_unbound_wq, &ch->timeout, VBUF_TIMEOUT);
 }
 
 /* Does any streaming client of this input hold buffers of the given size? */
@@ -1221,13 +1223,17 @@ static void sc0710_dma_dequeue_video(struct sc0710_dma_channel *ch,
 
 	/* Re-set the buffer timeout. The placeholder deadline is pushed
 	 * forward only when every streaming client got this frame: while any
-	 * client is still locked to a stale resolution the pending timer is
-	 * left alone, so it fires and keeps those clients fed with
+	 * client is still locked to a stale resolution the pending work is
+	 * left alone, so it runs and keeps those clients fed with
 	 * placeholders until they renegotiate (the timeout handler skips the
-	 * live-resolution clients and re-arms itself). A dead timer (the
-	 * resync stop deletes it) is still re-armed. */
-	if ((delivered && !stale_clients) || !timer_pending(&ch->timeout))
-		mod_timer(&ch->timeout, jiffies + VBUF_TIMEOUT);
+	 * live-resolution clients and re-arms itself). An idle work item (the
+	 * resync stop cancels it) is still re-armed, but queue_delayed_work
+	 * never overrides a pending deadline, such as the one a placeholder
+	 * pass sets while this frame is being delivered. */
+	if (delivered && !stale_clients)
+		mod_delayed_work(system_unbound_wq, &ch->timeout, VBUF_TIMEOUT);
+	else
+		queue_delayed_work(system_unbound_wq, &ch->timeout, VBUF_TIMEOUT);
 }
 
 
@@ -1496,7 +1502,7 @@ static void sc0710_dma_deliver_targeted(struct sc0710_dma_channel *ch,
 	ch->zc_frames_direct++;
 
 	/* Re-set the buffer timeout */
-	mod_timer(&ch->timeout, jiffies + VBUF_TIMEOUT);
+	mod_delayed_work(system_unbound_wq, &ch->timeout, VBUF_TIMEOUT);
 }
 
 /* Return an undelivered targeted buffer to the head of its client's queue
@@ -2393,8 +2399,8 @@ int sc0710_dma_channel_stop(struct sc0710_dma_channel *ch)
 {
 	/* Serialize against the service thread: a service pass that
 	 * already passed the state check must finish (and do its last
-	 * mod_timer) before we flip to STOPPED, so the caller's subsequent
-	 * timer_delete_sync() is final. */
+	 * mod_delayed_work) before we flip to STOPPED, so the caller's
+	 * subsequent cancel_delayed_work_sync() is final. */
 	mutex_lock(&ch->lock);
 	sc_write(ch->dev, 1, ch->reg_dma_control_w1c, 0x00000001);
 	if (zero_copy && ch->mediatype == CHTYPE_VIDEO)
