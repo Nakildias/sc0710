@@ -525,6 +525,17 @@ void sc0710_reset_dma_frame_sync(struct sc0710_dev *dev)
 		}
 	}
 
+	/* Phase 1 cancelled the frame work and only a delivered frame re-arms
+	 * it. If the signal drops again before one arrives nothing would, and
+	 * streaming clients would block in DQBUF with no placeholders. */
+	for (ch_idx = 0; ch_idx < SC0710_MAX_CHANNELS; ch_idx++) {
+		ch = &dev->channel[ch_idx];
+		if (ch->enabled && ch->mediatype == CHTYPE_VIDEO &&
+		    atomic_read(&ch->streaming_refcount) > 0)
+			queue_delayed_work(system_unbound_wq, &ch->timeout,
+				VBUF_TIMEOUT);
+	}
+
 	dev->reconfig_in_progress = 0;
 	mutex_unlock(&dev->kthread_dma_lock);
 

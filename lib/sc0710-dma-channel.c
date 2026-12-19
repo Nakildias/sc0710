@@ -381,45 +381,43 @@ static void sc0710_clp_broadcast_frame(struct sc0710_dma_channel *ch,
 	u8 input, const u8 *frame, u32 width, u32 height, u32 framesize)
 {
 	struct sc0710_client *client;
+	struct sc0710_buffer *vb_buf, *tmp;
+	LIST_HEAD(detached);
 	unsigned long flags;
 	int delivered = 0;
 
+	/* Detach under the locks, copy after (see sc0710_dma_dequeue_video). */
 	spin_lock_irqsave(&ch->client_list_lock, flags);
 	list_for_each_entry(client, &ch->client_list, list) {
-		struct sc0710_buffer *vb_buf;
 		unsigned long buf_flags;
-		u8 *dst;
 
 		if (!client->streaming || client->input != input ||
 		    client->stream_width != width || client->stream_height != height)
 			continue;
 
 		spin_lock_irqsave(&client->buffer_lock, buf_flags);
-		if (list_empty(&client->buffer_list)) {
-			spin_unlock_irqrestore(&client->buffer_lock, buf_flags);
-			continue;
+		vb_buf = list_first_entry_or_null(&client->buffer_list,
+			struct sc0710_buffer, list);
+		if (vb_buf && vb2_plane_vaddr(&vb_buf->vb.vb2_buf, 0) &&
+		    vb2_plane_size(&vb_buf->vb.vb2_buf, 0) >= framesize) {
+			vb_buf->vb.sequence = ch->frame_sequence;
+			list_move_tail(&vb_buf->list, &detached);
 		}
-		vb_buf = list_first_entry(&client->buffer_list, struct sc0710_buffer, list);
-		dst = vb2_plane_vaddr(&vb_buf->vb.vb2_buf, 0);
-		if (!dst ||
-		    vb2_plane_size(&vb_buf->vb.vb2_buf, 0) < framesize) {
-			spin_unlock_irqrestore(&client->buffer_lock, buf_flags);
-			continue;
-		}
-
-		memcpy(dst, frame, framesize);
-		vb2_set_plane_payload(&vb_buf->vb.vb2_buf, 0, framesize);
-		vb_buf->vb.vb2_buf.timestamp = ktime_get_ns();
-		vb_buf->vb.sequence = ch->frame_sequence;
-		vb_buf->vb.field = V4L2_FIELD_NONE;
-
-		list_del(&vb_buf->list);
-		vb2_buffer_done(&vb_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
-		delivered = 1;
-
 		spin_unlock_irqrestore(&client->buffer_lock, buf_flags);
 	}
 	spin_unlock_irqrestore(&ch->client_list_lock, flags);
+
+	/* No reschedule points here: the conveyor ring holds only a few
+	 * milliseconds of 4K60, so don't volunteer to leave the CPU. */
+	list_for_each_entry_safe(vb_buf, tmp, &detached, list) {
+		list_del(&vb_buf->list);
+		memcpy(vb2_plane_vaddr(&vb_buf->vb.vb2_buf, 0), frame, framesize);
+		vb2_set_plane_payload(&vb_buf->vb.vb2_buf, 0, framesize);
+		vb_buf->vb.vb2_buf.timestamp = ktime_get_ns();
+		vb_buf->vb.field = V4L2_FIELD_NONE;
+		vb2_buffer_done(&vb_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+		delivered = 1;
+	}
 
 	if (delivered)
 		mod_delayed_work(system_unbound_wq, &ch->timeout, VBUF_TIMEOUT);
@@ -952,6 +950,8 @@ static void sc0710_dma_dequeue_video(struct sc0710_dma_channel *ch,
 {
 	struct sc0710_dev *dev = ch->dev;
 	struct sc0710_client *client;
+	struct sc0710_buffer *vb_buf, *tmp;
+	LIST_HEAD(detached);
 	unsigned long flags;
 	u32 source_framesize = cached_framesize;
 	u32 source_w = cached_width, source_h = cached_height;
@@ -1137,14 +1137,15 @@ static void sc0710_dma_dequeue_video(struct sc0710_dma_channel *ch,
 		}
 	}
 
-	/* Broadcast frame to all streaming clients */
+	/* Broadcast frame to all streaming clients. Only pick the buffers under
+	 * the spinlocks: a 4K copy takes milliseconds and must not run with
+	 * IRQs off. A detached buffer stays vb2-active and driver-owned, and the
+	 * caller holds ch->lock, which a stopping client takes (see
+	 * sc0710_delivery_sync) before its buffers go back to vb2, so neither
+	 * the buffer nor its client can go away during the copy. */
 	spin_lock_irqsave(&ch->client_list_lock, flags);
 	list_for_each_entry(client, &ch->client_list, list) {
-		struct sc0710_buffer *vb_buf;
 		unsigned long buf_flags;
-		u8 *dst;
-		unsigned long buffer_size;
-		const u8 *src_frame = tm_frame ? tm_frame : woven_frame;
 
 		if (!client->streaming)
 			continue;
@@ -1160,61 +1161,51 @@ static void sc0710_dma_dequeue_video(struct sc0710_dma_channel *ch,
 		}
 
 		spin_lock_irqsave(&client->buffer_lock, buf_flags);
-
-		if (list_empty(&client->buffer_list)) {
-			spin_unlock_irqrestore(&client->buffer_lock, buf_flags);
-			continue; /* No buffer available for this client */
+		vb_buf = list_first_entry_or_null(&client->buffer_list,
+			struct sc0710_buffer, list);
+		if (vb_buf && vb2_plane_vaddr(&vb_buf->vb.vb2_buf, 0)) {
+			vb_buf->vb.sequence = ch->frame_sequence;
+			list_move_tail(&vb_buf->list, &detached);
 		}
-
-		vb_buf = list_first_entry(&client->buffer_list, struct sc0710_buffer, list);
-		dst = vb2_plane_vaddr(&vb_buf->vb.vb2_buf, 0);
-		buffer_size = vb2_plane_size(&vb_buf->vb.vb2_buf, 0);
-
-		if (!dst) {
-			spin_unlock_irqrestore(&client->buffer_lock, buf_flags);
-			continue;
-		}
-
-		if (src_frame) {
-			if (source_framesize <= buffer_size) {
-				memcpy(dst, src_frame, source_framesize);
-				vb2_set_plane_payload(&vb_buf->vb.vb2_buf, 0, source_framesize);
-			} else {
-				memcpy(dst, src_frame, buffer_size);
-				vb2_set_plane_payload(&vb_buf->vb.vb2_buf, 0, buffer_size);
-			}
-		} else if (dev->pixfmt->p010) {
-			/* The line regroup needs the whole frame's room. */
-			if (source_framesize > buffer_size ||
-			    sc0710_dma_chain_dq_p010(chain, dst, source_w, source_h) < 0) {
-				spin_unlock_irqrestore(&client->buffer_lock, buf_flags);
-				continue;
-			}
-			vb2_set_plane_payload(&vb_buf->vb.vb2_buf, 0, source_framesize);
-		} else {
-			int len;
-			if (source_framesize > buffer_size) {
-				len = sc0710_dma_chain_dq_to_ptr(ch, chain, dst, buffer_size);
-				vb2_set_plane_payload(&vb_buf->vb.vb2_buf, 0, buffer_size);
-			} else {
-				len = sc0710_dma_chain_dq_to_ptr(ch, chain, dst, source_framesize);
-				vb2_set_plane_payload(&vb_buf->vb.vb2_buf, 0, source_framesize);
-			}
-		}
-
-		vb_buf->vb.vb2_buf.timestamp = ktime_get_ns();
-		vb_buf->vb.sequence = ch->frame_sequence;
-		vb_buf->vb.field = cached_interlaced ?
-			V4L2_FIELD_INTERLACED : V4L2_FIELD_NONE;
-
-		list_del(&vb_buf->list);
-		vb2_buffer_done(&vb_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
-		delivered = 1;
-
 		spin_unlock_irqrestore(&client->buffer_lock, buf_flags);
 	}
 	ch->frame_sequence++;
 	spin_unlock_irqrestore(&ch->client_list_lock, flags);
+
+	list_for_each_entry_safe(vb_buf, tmp, &detached, list) {
+		struct vb2_buffer *vb = &vb_buf->vb.vb2_buf;
+		const u8 *src_frame = tm_frame ? tm_frame : woven_frame;
+		u8 *dst = vb2_plane_vaddr(vb, 0);
+		u32 len = min_t(unsigned long, source_framesize,
+			vb2_plane_size(vb, 0));
+
+		list_del(&vb_buf->list);
+
+		if (src_frame) {
+			sc0710_copy_resched(dst, src_frame, len);
+		} else if (dev->pixfmt->p010) {
+			/* The line regroup needs the whole frame's room. */
+			if (len < source_framesize ||
+			    sc0710_dma_chain_dq_p010(chain, dst, source_w, source_h) < 0) {
+				/* Nothing to deliver: back to the head of the
+				 * queue, the next frame tries it again. */
+				client = vb2_get_drv_priv(vb->vb2_queue);
+				spin_lock_irqsave(&client->buffer_lock, flags);
+				list_add(&vb_buf->list, &client->buffer_list);
+				spin_unlock_irqrestore(&client->buffer_lock, flags);
+				continue;
+			}
+		} else {
+			sc0710_dma_chain_dq_to_ptr(ch, chain, dst, len);
+		}
+
+		vb2_set_plane_payload(vb, 0, len);
+		vb->timestamp = ktime_get_ns();
+		vb_buf->vb.field = cached_interlaced ?
+			V4L2_FIELD_INTERLACED : V4L2_FIELD_NONE;
+		vb2_buffer_done(vb, VB2_BUF_STATE_DONE);
+		delivered = 1;
+	}
 
 	/* Count for the zero-copy split only when a client actually got the
 	 * frame; drops and skips count in neither bucket. */
