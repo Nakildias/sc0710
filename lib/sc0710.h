@@ -999,6 +999,7 @@ const char *sc0710_colorspace_ascii(enum sc0710_colorspace_e val);
 void sc0710_dma_chain_free(struct sc0710_dma_channel *ch, int nr);
 int  sc0710_dma_chain_alloc(struct sc0710_dma_channel *ch, int nr, int transfer_size);
 void sc0710_dma_chain_dump(struct sc0710_dma_channel *ch, struct sc0710_dma_descriptor_chain *chain, int nr);
+void sc0710_copy_resched(void *dst, const void *src, size_t len);
 int sc0710_dma_chain_dq_p010(struct sc0710_dma_descriptor_chain *chain, u8 *dst, u32 width, u32 height);
 int sc0710_dma_chain_dq_to_ptr(struct sc0710_dma_channel *ch, struct sc0710_dma_descriptor_chain *chain, u8 *dst, int dstlen);
 

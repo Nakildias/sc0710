@@ -408,10 +408,11 @@ static void sc0710_fill_black_p010(u8 *dst, u32 w, u32 h, u32 len)
 	u32 luma_words = min(w * h, words);
 	u32 n;
 
-	for (n = 0; n < luma_words; n++)
-		p[n] = 64 << 6;
-	for (; n < words; n++)
-		p[n] = 512 << 6;
+	for (n = 0; n < words; n++) {
+		p[n] = n < luma_words ? 64 << 6 : 512 << 6;
+		if (!(n % SZ_128K))
+			cond_resched();
+	}
 }
 
 #define FILL_MODE_COLORBARS 0
@@ -497,6 +498,7 @@ static void fill_frame_from_image(unsigned char *dest_frame,
 			/* Copy YUYV macropixel (4 bytes = 2 pixels) */
 			memcpy(dest_pixel, src_pixel, 4);
 		}
+		cond_resched();
 	}
 }
 
@@ -681,7 +683,7 @@ static void sc0710_clp_fill_status_nv12(u8 *dst, unsigned long buf_size,
 	if (!img || !use_status_images || !cached) {
 		memset(dst, 0x10, SC0710_CLP_WIDTH * SC0710_CLP_HEIGHT);
 	} else {
-		memcpy(dst, cached, SC0710_CLP_SIZEIMAGE);
+		sc0710_copy_resched(dst, cached, SC0710_CLP_SIZEIMAGE);
 		return;
 	}
 
@@ -700,7 +702,7 @@ static void sc0710_clp_fill_status_hd_nv12(u8 *dst, unsigned long buf_size,
 	if (!img || !use_status_images || !cached) {
 		memset(dst, 0x10, SC0710_CLP_HD_WIDTH * SC0710_CLP_HD_HEIGHT);
 	} else {
-		memcpy(dst, cached, SC0710_CLP_HD_SIZEIMAGE);
+		sc0710_copy_resched(dst, cached, SC0710_CLP_HD_SIZEIMAGE);
 		return;
 	}
 	memset(dst + SC0710_CLP_HD_WIDTH * SC0710_CLP_HD_HEIGHT, 0x80,
@@ -805,6 +807,7 @@ static void fill_frame(struct sc0710_dma_channel *ch,
 	for (i = 1; i < height; i++) {
 		memcpy(dest_frame + width_bytes, dest_frame, width_bytes);
 		dest_frame += width_bytes;
+		cond_resched();
 	}
 }
 
@@ -1726,13 +1729,18 @@ static unsigned long sc0710_placeholder_delay(struct sc0710_dev *dev)
 	return sc0710_placeholder_interval(rate_fmt);
 }
 
-/* The placeholder work fills buffers it has detached from a client's list
- * with no lock held. A client clears streaming under client_list_lock, so
- * no later pass picks it, then calls this to wait out a pass that may still
- * hold one of its buffers before returning them to vb2. The cancel drops
- * the next pass for every client, so re-arm it while others still stream. */
-static void sc0710_placeholder_sync(struct sc0710_dma_channel *ch, bool rearm)
+/* The placeholder work and the DMA service both fill buffers they have
+ * detached from a client's list with no spinlock held. A client clears
+ * streaming under client_list_lock, so no later pass picks it, then calls
+ * this to wait out a pass that may still hold one of its buffers before
+ * returning them to vb2. A service pass runs entirely under ch->lock, so
+ * taking that once drains it. The cancel drops the next placeholder pass
+ * for every client, so re-arm it while others still stream. */
+static void sc0710_delivery_sync(struct sc0710_dma_channel *ch, bool rearm)
 {
+	mutex_lock(&ch->lock);
+	mutex_unlock(&ch->lock);
+
 	cancel_delayed_work_sync(&ch->timeout);
 	if (rearm)
 		mod_delayed_work(system_unbound_wq, &ch->timeout,
@@ -1750,7 +1758,7 @@ static void sc0710_start_streaming_unwind(struct sc0710_dma_channel *ch,
 	spin_lock_irqsave(&ch->client_list_lock, flags);
 	client->streaming = false;
 	spin_unlock_irqrestore(&ch->client_list_lock, flags);
-	sc0710_placeholder_sync(ch,
+	sc0710_delivery_sync(ch,
 		atomic_dec_return(&ch->streaming_refcount) > 0);
 	vfree(client->status_cache);
 	client->status_cache = NULL;
@@ -1798,18 +1806,15 @@ static int sc0710_start_streaming(struct vb2_queue *q, unsigned int count)
 			__func__, sw, sh, sfs);
 	}
 
-	/* Mark this client as streaming (see sc0710_placeholder_sync) */
-	spin_lock_irqsave(&ch->client_list_lock, flags);
-	client->streaming = true;
-	spin_unlock_irqrestore(&ch->client_list_lock, flags);
-
 	/* Increment streaming reference count */
 	refcount = atomic_inc_return(&ch->streaming_refcount);
 	dprintk(1, "%s() streaming refcount now %d\n", __func__, refcount);
 
 	/* Zero-copy is strict single-client: frames DMA into one client's
 	 * buffers, and there is no copy pass to fan out to a second. The
-	 * refcount doubles as the race-free exclusivity check. */
+	 * refcount doubles as the race-free exclusivity check. Refuse before
+	 * marking the client streaming: once marked, a frame could complete
+	 * one of its buffers, which a failed STREAMON must not have done. */
 	if (zero_copy && refcount > 1) {
 		printk_ratelimited(KERN_WARNING
 			"%s: zero-copy: a client is already streaming, refusing a second\n",
@@ -1817,6 +1822,11 @@ static int sc0710_start_streaming(struct vb2_queue *q, unsigned int count)
 		sc0710_start_streaming_unwind(ch, client);
 		return -EBUSY;
 	}
+
+	/* Mark this client as streaming (see sc0710_delivery_sync) */
+	spin_lock_irqsave(&ch->client_list_lock, flags);
+	client->streaming = true;
+	spin_unlock_irqrestore(&ch->client_list_lock, flags);
 
 	/* Only touch DMA if we're the first streaming client.
 	 * kthread_dma_lock serializes this against the HDMI thread's resync:
@@ -1875,7 +1885,7 @@ static void sc0710_stop_streaming(struct vb2_queue *q)
 
 	dprintk(1, "%s()\n", __func__);
 
-	/* Mark this client as not streaming (see sc0710_placeholder_sync) */
+	/* Mark this client as not streaming (see sc0710_delivery_sync) */
 	spin_lock_irqsave(&ch->client_list_lock, flags);
 	client->streaming = false;
 	spin_unlock_irqrestore(&ch->client_list_lock, flags);
@@ -1920,9 +1930,10 @@ static void sc0710_stop_streaming(struct vb2_queue *q)
 	}
 	/* Not the last client: the work keeps serving the others, so this
 	 * wait needs no ordering against service re-arms and runs outside
-	 * kthread_dma_lock. */
+	 * kthread_dma_lock. (The last client drained the service above: the
+	 * DMA thread holds kthread_dma_lock across every pass.) */
 	if (refcount > 0)
-		sc0710_placeholder_sync(ch, true);
+		sc0710_delivery_sync(ch, true);
 	vfree(client->status_cache);
 	client->status_cache = NULL;
 
@@ -2401,7 +2412,6 @@ static void sc0710_fill_status_yuyv(struct sc0710_dma_channel *ch,
 	 * was never generated: key on which one it is going to draw. */
 	int images = READ_ONCE(use_status_images) ? (art ? 2 : 1) : 0;
 	size_t len = (size_t)w * 2 * h;
-	size_t off, n;
 
 	if (!len)
 		return;
@@ -2412,7 +2422,8 @@ static void sc0710_fill_status_yuyv(struct sc0710_dma_channel *ch,
 		client->status_cache = NULL;
 	}
 	if (!client->status_cache) {
-		client->status_cache = vmalloc(len);
+		/* Retried on every pass while it fails, so don't warn. */
+		client->status_cache = __vmalloc(len, GFP_KERNEL | __GFP_NOWARN);
 		client->status_cache_w = w;
 		client->status_cache_h = h;
 		client->status_cache_mode = -1;
@@ -2428,11 +2439,7 @@ static void sc0710_fill_status_yuyv(struct sc0710_dma_channel *ch,
 		client->status_cache_mode = fillmode;
 		client->status_cache_images = images;
 	}
-	for (off = 0; off < len; off += n) {
-		n = min_t(size_t, len - off, SZ_256K);
-		memcpy(dst + off, client->status_cache + off, n);
-		cond_resched();
-	}
+	sc0710_copy_resched(dst, client->status_cache, len);
 }
 
 /* Fill one placeholder frame into a buffer the work has detached from
@@ -2480,7 +2487,10 @@ static void sc0710_fill_placeholder(struct sc0710_dma_channel *ch,
 		 * RGB black is all zeros. */
 		if (fill_fs > buf_sz)
 			fill_fs = buf_sz;
-		memset(dst, 0, fill_fs);
+		for (u32 off = 0; off < fill_fs; off += SZ_256K) {
+			memset(dst + off, 0, min_t(u32, fill_fs - off, SZ_256K));
+			cond_resched();
+		}
 		vb2_set_plane_payload(&buf->vb.vb2_buf, 0, fill_fs);
 	} else {
 		int fillmode = dev->cable_connected ?
@@ -2605,6 +2615,7 @@ static void sc0710_vid_timeout(struct work_struct *work)
 		list_del(&buf->list);
 		sc0710_fill_placeholder(ch, buf, fmt, eff_w, eff_h, eff_fs);
 		buf->vb.vb2_buf.timestamp = ktime_get_ns();
+		buf->vb.field = V4L2_FIELD_NONE;
 		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
 	}
 

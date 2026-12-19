@@ -38,7 +38,20 @@
                 printk(KERN_DEBUG "%s: " fmt, dev->name, ## arg);\
         } while (0)
 
-/* Copy the chain contents into a target buffer, don't overflow.
+/* memcpy for whole frames, in chunks with reschedule points between them so
+ * it doesn't hog the CPU on a non-preemptible kernel. May sleep. */
+void sc0710_copy_resched(void *dst, const void *src, size_t len)
+{
+	size_t n;
+
+	for (; len; len -= n, dst += n, src += n) {
+		n = min_t(size_t, len, SZ_256K);
+		memcpy(dst, src, n);
+		cond_resched();
+	}
+}
+
+/* Copy the chain contents into a target buffer, don't overflow. May sleep.
  * Return numbers of bytes, or < 0 if overflow detected.
  */
 int sc0710_dma_chain_dq_to_ptr(struct sc0710_dma_channel *ch, struct sc0710_dma_descriptor_chain *chain, u8 *dst, int dstlen)
@@ -49,7 +62,7 @@ int sc0710_dma_chain_dq_to_ptr(struct sc0710_dma_channel *ch, struct sc0710_dma_
 
 	for (i = 0; i < chain->numAllocations; i++) {
 		if (len + dca->buf_size <= dstlen) {
-			memcpy(dst + len, dca->buf_cpu, dca->buf_size);
+			sc0710_copy_resched(dst + len, dca->buf_cpu, dca->buf_size);
 			len += dca->buf_size;
 		} else {
 			return -EOVERFLOW;
@@ -103,6 +116,7 @@ int sc0710_dma_chain_dq_p010(struct sc0710_dma_descriptor_chain *chain,
 			return -EOVERFLOW;
 		y += 2 * line;
 		uv += line;
+		cond_resched();
 	}
 	return width * 3 * height;
 }
