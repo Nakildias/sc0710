@@ -512,6 +512,147 @@ EOF
     fi
 }
 
+sc0710_cli_unload_clean() {
+    local fw_lib drv_dir unbind_file refcnt_file bdf refcnt="" i unbind_err=0
+    local -a bdfs=() nodes=()
+
+    SC0710_LAST_UNLOAD_NODES=()
+    if fw_lib=$(sc0710_firmware_lib_path 2>/dev/null); then
+        # shellcheck source=/dev/null
+        SC0710_DRV_NAME="$DRV_NAME" source "$fw_lib"
+        if declare -F sc0710_unload_driver_clean >/dev/null 2>&1; then
+            sc0710_unload_driver_clean
+            return $?
+        fi
+    fi
+
+    lsmod | grep -q "^${DRV_NAME}[[:space:]]" || return 0
+
+    drv_dir="/sys/bus/pci/drivers/${DRV_NAME}"
+    unbind_file="${drv_dir}/unbind"
+    refcnt_file="/sys/module/${DRV_NAME}/refcnt"
+
+    # Self-contained fallback when sc0710-firmware-lib.sh is unavailable:
+    # snapshot owned nodes, PCI-unbind, wait up to 3s for refcnt==0, rmmod.
+    for v in /sys/class/video4linux/video*; do
+        [[ -e "$v" ]] || continue
+        if [[ "$(readlink -f "$v/device/driver" 2>/dev/null || true)" == */"$DRV_NAME" ]]; then
+            nodes+=("/dev/$(basename "$v")")
+        fi
+    done
+    for bdf in "$drv_dir"/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*; do
+        [[ -d "$bdf" ]] || continue
+        for carddir in "$bdf"/sound/card*; do
+            [[ -d "$carddir" ]] || continue
+            local n="${carddir##*/card}"
+            [[ "$n" =~ ^[0-9]+$ ]] || continue
+            nodes+=("/dev/snd/controlC${n}")
+            for dev in /dev/snd/pcmC"${n}"D*; do
+                [[ -e "$dev" ]] && nodes+=("$dev")
+            done
+        done
+    done
+    SC0710_LAST_UNLOAD_NODES=("${nodes[@]}")
+
+    if [[ -d "$drv_dir" && -w "$unbind_file" ]]; then
+        for bdf in "$drv_dir"/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*; do
+            [[ -e "$bdf" ]] || continue
+            bdfs+=("$(basename "$bdf")")
+        done
+        for bdf in "${bdfs[@]}"; do
+            echo "Unbinding ${DRV_NAME} PCI device ${bdf}..."
+            if ! printf '%s\n' "$bdf" > "$unbind_file" 2>/dev/null; then
+                echo "WARNING: Failed to unbind ${bdf} from ${DRV_NAME}"
+                unbind_err=1
+            fi
+        done
+    fi
+
+    for ((i = 0; i <= 60; i++)); do
+        lsmod | grep -q "^${DRV_NAME}[[:space:]]" || return 0
+        if [[ -r "$refcnt_file" ]]; then
+            refcnt=$(tr -d '[:space:]' < "$refcnt_file" 2>/dev/null || echo "")
+            [[ "$refcnt" == "0" ]] && break
+        fi
+        (( i < 60 )) && sleep 0.05
+    done
+
+    if [[ -r "$refcnt_file" ]]; then
+        refcnt=$(tr -d '[:space:]' < "$refcnt_file" 2>/dev/null || echo "")
+    else
+        refcnt=""
+    fi
+
+    if [[ -z "$refcnt" || "$refcnt" == "0" ]]; then
+        if rmmod "$DRV_NAME" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.05
+        if rmmod "$DRV_NAME" 2>/dev/null; then
+            return 0
+        fi
+    fi
+
+    lsmod | grep -q "^${DRV_NAME}[[:space:]]" || return 0
+    echo "ERROR: ${DRV_NAME} could not be unloaded cleanly (refcnt=${refcnt:-unknown}, unbind_err=${unbind_err})."
+    echo "Processes still holding ${DRV_NAME} device node(s):"
+    sc0710_cli_print_holders "${nodes[@]}" || \
+        echo "  (no open /dev/video* or /dev/snd/* fd matched; check lsmod / kernel refs)"
+    return 1
+}
+
+sc0710_cli_find_holders() {
+    local fw_lib nodes_joined=""
+    if declare -F sc0710_find_device_holders >/dev/null 2>&1; then
+        sc0710_find_device_holders "$@"
+        return $?
+    fi
+    if fw_lib=$(sc0710_firmware_lib_path 2>/dev/null); then
+        # shellcheck source=/dev/null
+        SC0710_DRV_NAME="$DRV_NAME" source "$fw_lib"
+        if declare -F sc0710_find_device_holders >/dev/null 2>&1; then
+            sc0710_find_device_holders "$@"
+            return $?
+        fi
+    fi
+    if [[ $# -gt 0 ]]; then
+        printf -v nodes_joined '%s\n' "$@"
+    fi
+    { find /proc -maxdepth 3 -regextype posix-extended -regex '/proc/[0-9]+/fd/[0-9]+' \
+        -type l -printf '%h\t%l\n' 2>/dev/null || true; } | \
+    SC0710_HOLDER_NODES="$nodes_joined" awk '
+        BEGIN {
+            n = split(ENVIRON["SC0710_HOLDER_NODES"], arr, "\n")
+            has_nodes = 0
+            for (i = 1; i <= n; i++) {
+                if (arr[i] != "") { want[arr[i]] = 1; has_nodes = 1 }
+            }
+        }
+        {
+            tab = index($0, "\t"); if (tab == 0) next
+            dir = substr($0, 1, tab - 1); tgt = substr($0, tab + 1)
+            clean = tgt; sub(/ \(deleted\)$/, "", clean)
+            matched = has_nodes ? (clean in want) : (tgt ~ /^\/dev\/(video[0-9]+|snd\/(control|pcm)C[0-9][^ ]*) \(deleted\)$/)
+            if (!matched) next
+            pid = dir; sub(/^\/proc\//, "", pid); sub(/\/fd$/, "", pid)
+            key = pid "\t" tgt; if (key in seen) next; seen[key] = 1
+            comm = "unknown"; cf = "/proc/" pid "/comm"
+            if ((getline line < cf) > 0) comm = line; close(cf)
+            print pid "\t" comm "\t" tgt
+        }
+    ' | sort -t$'\t' -k1,1n -k3,3
+}
+
+sc0710_cli_print_holders() {
+    local found=0 pid comm tgt
+    while IFS=$'\t' read -r pid comm tgt; do
+        [[ -n "$pid" ]] || continue
+        found=1
+        echo "  PID ${pid} (${comm}): ${tgt}"
+    done < <(sc0710_cli_find_holders "$@")
+    [[ "$found" -eq 1 ]]
+}
+
 sc0710_remove_firmware_files() {
     rm -f /lib/firmware/sc0710/SC0710.FWI.HEX 2>/dev/null || true
     rm -f /lib/firmware/sc0710/CAMLINKPRO.FWI.HEX 2>/dev/null || true
@@ -1101,33 +1242,68 @@ sc0710_find_video_dev() {
     return 1
 }
 
-# Stop PipeWire so we can open the capture node exclusively.
-# Sets SC0710_HDR_TEST_PW_UIDS for later restart.
+# Release the capture node for exclusive HDR self-test without touching
+# pipewire.socket, pipewire-pulse.socket, pipewire.service, or
+# pipewire-pulse.service (stopping those can disrupt complex PipeWire setups).
+# If WirePlumber alone holds the video node, pause wireplumber.service and
+# restart it afterwards. Sets SC0710_HDR_TEST_WP_UIDS for cleanup.
 sc0710_hdr_test_stop_pipewire() {
-    local uid pid
-    SC0710_HDR_TEST_PW_UIDS=()
-    while read -r pid; do
-        uid=$(stat -c %u "/proc/$pid" 2>/dev/null) || continue
-        SC0710_HDR_TEST_PW_UIDS+=("$uid")
-    done < <(pgrep -x pipewire 2>/dev/null || true)
-    for uid in $(printf '%s\n' "${SC0710_HDR_TEST_PW_UIDS[@]}" | sort -u); do
-        sudo -u "#$uid" XDG_RUNTIME_DIR="/run/user/$uid" \
-            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-            systemctl --user stop pipewire.socket pipewire-pulse.socket \
-                pipewire.service pipewire-pulse.service wireplumber.service 2>/dev/null || true
+    local video="${1:-}" pid comm tgt uid i
+    local -a holders=() other_holders=() wp_uids=()
+    SC0710_HDR_TEST_WP_UIDS=()
+
+    if [[ -n "$video" ]]; then
+        mapfile -t holders < <(sc0710_cli_find_holders "$video")
+    else
+        mapfile -t holders < <(sc0710_cli_find_holders)
+    fi
+
+    [[ ${#holders[@]} -eq 0 ]] && return 0
+
+    for line in "${holders[@]}"; do
+        IFS=$'\t' read -r pid comm tgt <<< "$line"
+        [[ -n "$pid" ]] || continue
+        if [[ "$comm" == "wireplumber" ]]; then
+            uid=$(stat -c %u "/proc/$pid" 2>/dev/null) || continue
+            wp_uids+=("$uid")
+        else
+            other_holders+=("PID ${pid} (${comm}): ${tgt}")
+        fi
     done
-    sleep 0.5
+
+    if [[ ${#other_holders[@]} -gt 0 ]]; then
+        echo -e "${RED}[ERROR]${NC} ${video:-sc0710 video node} is busy; close these apps and retry:"
+        printf '  %s\n' "${other_holders[@]}"
+        return 1
+    fi
+
+    SC0710_HDR_TEST_WP_UIDS=("${wp_uids[@]}")
+    if [[ ${#SC0710_HDR_TEST_WP_UIDS[@]} -gt 0 ]]; then
+        echo -e "${BLUE}::${NC} Pausing WirePlumber only (preserving PipeWire)..."
+        for uid in $(printf '%s\n' "${SC0710_HDR_TEST_WP_UIDS[@]}" | sort -u); do
+            sudo -u "#$uid" XDG_RUNTIME_DIR="/run/user/$uid" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+                systemctl --user stop wireplumber.service 2>/dev/null || true
+        done
+        for ((i = 0; i < 40; i++)); do
+            if [[ -n "$video" ]] && [[ -z "$(sc0710_cli_find_holders "$video")" ]]; then
+                break
+            fi
+            sleep 0.05
+        done
+    fi
+    return 0
 }
 
 sc0710_hdr_test_start_pipewire() {
     local uid
-    for uid in $(printf '%s\n' "${SC0710_HDR_TEST_PW_UIDS[@]:-}" | sort -u); do
+    for uid in $(printf '%s\n' "${SC0710_HDR_TEST_WP_UIDS[@]:-}" | sort -u); do
         [[ -n "$uid" ]] || continue
         sudo -u "#$uid" XDG_RUNTIME_DIR="/run/user/$uid" \
             DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-            systemctl --user start pipewire.socket pipewire-pulse.socket 2>/dev/null || true
+            systemctl --user start wireplumber.service 2>/dev/null || true
     done
-    SC0710_HDR_TEST_PW_UIDS=()
+    SC0710_HDR_TEST_WP_UIDS=()
 }
 
 # Apply module params + V4L2 FourCC for one HDR-test cell.
@@ -1324,10 +1500,10 @@ sc0710_hdr_self_test() {
         echo ""
     } > "$meta"
 
-    echo -e "${BLUE}::${NC} Stopping PipeWire for exclusive capture..."
-    sc0710_hdr_test_stop_pipewire
-    fuser -k "$video" >/dev/null 2>&1 || true
-    sleep 0.5
+    echo -e "${BLUE}::${NC} Checking exclusive access to ${video}..."
+    if ! sc0710_hdr_test_stop_pipewire "$video"; then
+        return 1
+    fi
 
     # slug|label|force_eotf|hdr_bgr24|sw_tonemap|fourcc
     # Keep ≤12 cells. 00 = no-HDR reference (forced SDR).
@@ -1462,10 +1638,10 @@ sc0710_hdr_hw_ab_test() {
         echo ""
     } > "$meta"
 
-    echo -e "${BLUE}::${NC} Stopping PipeWire for exclusive capture..."
-    sc0710_hdr_test_stop_pipewire
-    fuser -k "$video" >/dev/null 2>&1 || true
-    sleep 0.5
+    echo -e "${BLUE}::${NC} Checking exclusive access to ${video}..."
+    if ! sc0710_hdr_test_stop_pipewire "$video"; then
+        return 1
+    fi
 
     # slug|label|force_eotf|hdr_bgr24|sw_tonemap|hw_tonemap|fourcc
     while IFS='|' read -r mode_slug mode_label fe bgr tm hw fourcc; do
@@ -1704,87 +1880,73 @@ case "$1" in
         fi
         ;;
     -u|--unload)
-        if ! lsmod | grep -q "$DRV_NAME"; then
+        if ! lsmod | grep -q "^${DRV_NAME}[[:space:]]"; then
             echo -e "${GREEN}[OK]${NC} Driver is not loaded."
             exit 0
         fi
-        echo -e "${BLUE}::${NC} Unloading driver..."
+        echo -e "${BLUE}::${NC} Unloading driver via PCI unbind (zero audio disruption)..."
 
-        if rmmod "$DRV_NAME" 2>/dev/null; then
+        if sc0710_cli_unload_clean; then
             echo -e "${GREEN}[OK]${NC} Driver unloaded successfully."
             exit 0
         fi
 
-        echo -e "${YELLOW}[BUSY]${NC} Module is in use. Stopping PipeWire and consumers..."
-        # A plain kill is not enough: systemd restarts the session manager
-        # within a second and it re-grabs the card's nodes before the rmmod
-        # retry. Stop the user services first - BOTH sockets, or any client
-        # touching the pulse socket resurrects the whole stack (wireplumber
-        # is WantedBy=pipewire.service) - and restart them once unloaded.
-        PW_UIDS=()
-        while read -r pid; do
-            uid=$(stat -c %u "/proc/$pid" 2>/dev/null) || continue
-            PW_UIDS+=("$uid")
-        done < <(pgrep -x pipewire 2>/dev/null || true)
-        for uid in $(printf '%s\n' "${PW_UIDS[@]}" | sort -u); do
-            sudo -u "#$uid" XDG_RUNTIME_DIR="/run/user/$uid" \
-                DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-                systemctl --user stop pipewire.socket pipewire-pulse.socket \
-                    pipewire.service pipewire-pulse.service wireplumber.service || true
-        done
-
-        # Target only THIS driver's video nodes, never the whole of
-        # /dev/video* (holders of webcams etc. are unrelated apps).
-        VID_NODES=()
-        for v in /sys/class/video4linux/video*; do
-            [[ -e "$v" ]] || continue
-            if [[ "$(readlink "$v/device/driver" 2>/dev/null)" == */"$DRV_NAME" ]]; then
-                VID_NODES+=("/dev/$(basename "$v")")
+        # Never stop pipewire.socket/pipewire-pulse.socket/pipewire.service/
+        # pipewire-pulse.service and never rmmod -f. Only offer an interactive
+        # WirePlumber-only restart if WirePlumber is still holding a node.
+        WP_UIDS=()
+        while IFS=$'\t' read -r pid comm _tgt; do
+            if [[ "$comm" == "wireplumber" && -n "$pid" ]]; then
+                uid=$(stat -c %u "/proc/$pid" 2>/dev/null) || continue
+                WP_UIDS+=("$uid")
             fi
-        done
+        done < <(sc0710_cli_find_holders "${SC0710_LAST_UNLOAD_NODES[@]}")
 
-        # The card holds ALSA nodes too; target only THIS card's sound
-        # devices, never the whole of /dev/snd (holders of other cards are
-        # the desktop's audio stack).
-        SND_NODES=()
-        CARD_LINK=$(readlink "/proc/asound/$DRV_NAME" 2>/dev/null || true)
-        if [[ "$CARD_LINK" == card* ]]; then
-            N="${CARD_LINK#card}"
-            SND_NODES=(/dev/snd/pcmC"$N"D* /dev/snd/controlC"$N")
-        fi
-        fuser -k "${VID_NODES[@]}" "${SND_NODES[@]}" >/dev/null 2>&1 || true
-        sleep 1
-
-        if ! rmmod "$DRV_NAME" 2>/dev/null; then
-            sleep 2
-            if ! rmmod "$DRV_NAME" 2>/dev/null; then
-                # Never rmmod -f: force-unloading under an open capture fd
-                # is a guaranteed kernel panic, not a recovery.
-                echo -e "${RED}[ERROR]${NC} Module is still in use; close these and retry:"
-                fuser -v "${VID_NODES[@]}" "${SND_NODES[@]}" 2>&1 || true
-                for uid in $(printf '%s\n' "${PW_UIDS[@]}" | sort -u); do
+        if [[ -t 0 && ${#WP_UIDS[@]} -gt 0 ]]; then
+            read -r -p "Restart WirePlumber only (leaves PipeWire session running) and retry rmmod? [y/N] " WP_RESP
+            if [[ "$WP_RESP" =~ ^[yY]$ ]]; then
+                mapfile -t WP_UIDS < <(printf '%s\n' "${WP_UIDS[@]}" | sort -u)
+                for uid in "${WP_UIDS[@]}"; do
                     sudo -u "#$uid" XDG_RUNTIME_DIR="/run/user/$uid" \
                         DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-                        systemctl --user start pipewire.socket pipewire-pulse.socket 2>/dev/null || true
+                        systemctl --user stop wireplumber.service 2>/dev/null || true
                 done
+                UNLOAD_RC=1
+                for ((i = 0; i <= 60; i++)); do
+                    if ! lsmod | grep -q "^${DRV_NAME}[[:space:]]"; then
+                        UNLOAD_RC=0
+                        break
+                    fi
+                    refcnt=$(tr -d '[:space:]' < "/sys/module/${DRV_NAME}/refcnt" 2>/dev/null || echo "")
+                    [[ "$refcnt" == "0" ]] && break
+                    (( i < 60 )) && sleep 0.05
+                done
+                if [[ "$UNLOAD_RC" -ne 0 ]] && rmmod "$DRV_NAME" 2>/dev/null; then
+                    UNLOAD_RC=0
+                fi
+                for uid in "${WP_UIDS[@]}"; do
+                    sudo -u "#$uid" XDG_RUNTIME_DIR="/run/user/$uid" \
+                        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+                        systemctl --user start wireplumber.service 2>/dev/null || true
+                done
+                if [[ "$UNLOAD_RC" -eq 0 ]]; then
+                    echo -e "${GREEN}[OK]${NC} Driver unloaded successfully (WirePlumber restarted)."
+                    exit 0
+                fi
+                echo -e "${RED}[ERROR]${NC} Module is still in use after WirePlumber restart:"
+                sc0710_cli_print_holders "${SC0710_LAST_UNLOAD_NODES[@]}" || true
                 exit 1
             fi
         fi
-        echo -e "${GREEN}[OK]${NC} Driver unloaded successfully."
-        if [[ ${#PW_UIDS[@]} -gt 0 ]]; then
-            echo -e "${BLUE}[INFO]${NC} Restarting PipeWire..."
-            for uid in $(printf '%s\n' "${PW_UIDS[@]}" | sort -u); do
-                sudo -u "#$uid" XDG_RUNTIME_DIR="/run/user/$uid" \
-                    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-                    systemctl --user start pipewire.socket pipewire-pulse.socket 2>/dev/null || true
-            done
-        fi
+
+        echo -e "${RED}[ERROR]${NC} Module is still in use; close the processes listed above and retry."
+        exit 1
         ;;
     --restart)
         # Always a real unload+load, even when the card is bound and healthy:
         # a reload is how new firmware/EDID files and module params get picked
         # up. --load re-verifies the ECP5 on cards that require runtime firmware.
-        "$0" --unload
+        "$0" --unload || exit 1
         sleep 1
         exec "$0" --load
         ;;
@@ -2189,7 +2351,7 @@ case "$1" in
             exit 1
         fi
         echo -e "${BLUE}::${NC} Forcing module rebuild..."
-        lsmod | grep -q "$DRV_NAME" && rmmod "$DRV_NAME" 2>/dev/null || true
+        lsmod | grep -q "^${DRV_NAME}[[:space:]]" && { "$0" --unload || exit 1; }
         rm -f "$SRC_DIR/.built-for-kernel"
         (cd "$SRC_DIR" && bash "$SRC_DIR/build-and-load.sh") && echo -e "${GREEN}[OK]${NC} Module rebuilt." || { echo -e "${RED}[ERROR]${NC} Rebuild failed."; exit 1; }
         ;;
@@ -2278,7 +2440,7 @@ case "$1" in
             echo -e "  It predates this CLI; rebuild and reinstall from this source tree first."
             exit 1
         fi
-        "$0" --unload
+        "$0" --unload || exit 1
         echo -e "${BLUE}::${NC} Loading with hdmi_rate_decode=$2..."
         if ! modprobe "$DRV_NAME" "hdmi_rate_decode=$2"; then
             echo -e "${RED}[ERROR]${NC} Load failed."

@@ -289,66 +289,99 @@ def sc0710_video_nodes():
     return nodes
 
 
-def stop_pipewire_holders():
-    uids = []
-    try:
-        out = subprocess.check_output(["pgrep", "-x", "pipewire"], text=True)
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return []
-    for pid in out.split():
-        try:
-            uids.append(os.stat(f"/proc/{pid}").st_uid)
-        except OSError:
-            pass
-    uniq = sorted(set(uids))
-    for uid in uniq:
-        target = _uid_to_user(uid) if _HAVE_PKEXEC else f"#{uid}"
-        if target is None:
-            continue
-        subprocess.run(
-            elevate(["bash", "-c",
-                     f"export XDG_RUNTIME_DIR=/run/user/{uid}; "
-                     f"export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus; "
-                     "systemctl --user stop pipewire.socket pipewire-pulse.socket "
-                     "pipewire.service pipewire-pulse.service wireplumber.service "
-                     "2>/dev/null || true"], user=target),
-            capture_output=True, timeout=30)
-    return uniq
+_CLEAN_UNLOAD_SCRIPT = r"""
+DRV=sc0710
+DRV_DIR="/sys/bus/pci/drivers/${DRV}"
+UNBIND_FILE="${DRV_DIR}/unbind"
+REFCNT_FILE="/sys/module/${DRV}/refcnt"
 
+lsmod | grep -q "^${DRV}[[:space:]]" || exit 0
 
-def start_pipewire(uids):
-    for uid in uids:
-        target = _uid_to_user(uid) if _HAVE_PKEXEC else f"#{uid}"
-        if target is None:
-            continue
-        subprocess.run(
-            elevate(["bash", "-c",
-                     f"export XDG_RUNTIME_DIR=/run/user/{uid}; "
-                     f"export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus; "
-                     "systemctl --user start pipewire.socket pipewire-pulse.socket"], user=target),
-            capture_output=True, timeout=30)
+nodes=()
+for v in /sys/class/video4linux/video*; do
+    [[ -e "$v" ]] || continue
+    if [[ "$(readlink -f "$v/device/driver" 2>/dev/null || true)" == */"$DRV" ]]; then
+        nodes+=("/dev/$(basename "$v")")
+    fi
+done
+for bdf in "$DRV_DIR"/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*; do
+    [[ -d "$bdf" ]] || continue
+    for carddir in "$bdf"/sound/card*; do
+        [[ -d "$carddir" ]] || continue
+        n="${carddir##*/card}"
+        [[ "$n" =~ ^[0-9]+$ ]] || continue
+        nodes+=("/dev/snd/controlC${n}")
+        for dev in /dev/snd/pcmC"${n}"D*; do
+            [[ -e "$dev" ]] && nodes+=("$dev")
+        done
+    done
+done
+
+if [[ -d "$DRV_DIR" && -w "$UNBIND_FILE" ]]; then
+    for bdf in "$DRV_DIR"/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*; do
+        [[ -e "$bdf" ]] || continue
+        printf '%s\n' "$(basename "$bdf")" > "$UNBIND_FILE" 2>/dev/null || true
+    done
+fi
+
+for ((i = 0; i <= 60; i++)); do
+    lsmod | grep -q "^${DRV}[[:space:]]" || exit 0
+    if [[ -r "$REFCNT_FILE" ]]; then
+        refcnt=$(tr -d '[:space:]' < "$REFCNT_FILE" 2>/dev/null || echo "")
+        [[ "$refcnt" == "0" ]] && break
+    fi
+    (( i < 60 )) && sleep 0.05
+done
+
+refcnt=""
+[[ -r "$REFCNT_FILE" ]] && refcnt=$(tr -d '[:space:]' < "$REFCNT_FILE" 2>/dev/null || echo "")
+if [[ -z "$refcnt" || "$refcnt" == "0" ]]; then
+    rmmod "$DRV" 2>/dev/null && exit 0
+    sleep 0.05
+    rmmod "$DRV" 2>/dev/null && exit 0
+fi
+
+lsmod | grep -q "^${DRV}[[:space:]]" || exit 0
+echo "Module still in use (refcnt=${refcnt:-unknown}). Holding processes:"
+nodes_joined=""
+if [[ ${#nodes[@]} -gt 0 ]]; then
+    printf -v nodes_joined '%s\n' "${nodes[@]}"
+fi
+{ find /proc -maxdepth 3 -regextype posix-extended -regex '/proc/[0-9]+/fd/[0-9]+' \
+    -type l -printf '%h\t%l\n' 2>/dev/null || true; } | \
+SC0710_HOLDER_NODES="$nodes_joined" awk '
+    BEGIN {
+        n = split(ENVIRON["SC0710_HOLDER_NODES"], arr, "\n")
+        has_nodes = 0
+        for (i = 1; i <= n; i++) {
+            if (arr[i] != "") { want[arr[i]] = 1; has_nodes = 1 }
+        }
+    }
+    {
+        tab = index($0, "\t"); if (tab == 0) next
+        dir = substr($0, 1, tab - 1); tgt = substr($0, tab + 1)
+        clean = tgt; sub(/ \(deleted\)$/, "", clean)
+        matched = has_nodes ? (clean in want) : (tgt ~ /^\/dev\/(video[0-9]+|snd\/(control|pcm)C[0-9][^ ]*) \(deleted\)$/)
+        if (!matched) next
+        pid = dir; sub(/^\/proc\//, "", pid); sub(/\/fd$/, "", pid)
+        key = pid "\t" tgt; if (key in seen) next; seen[key] = 1
+        comm = "unknown"; cf = "/proc/" pid "/comm"
+        if ((getline line < cf) > 0) comm = line; close(cf)
+        print "  PID " pid " (" comm "): " tgt
+    }
+' | sort -u
+exit 1
+"""
 
 
 def module_unload():
+    """Zero-disruption PCI-unbind unload (no PipeWire/WirePlumber restart)."""
     if not module_loaded():
         return True, "Already unloaded"
-    ok, err = sudo_run(["rmmod", "sc0710"], timeout=30)
-    if ok:
+    ok, out = sudo_run(["bash", "-c", _CLEAN_UNLOAD_SCRIPT], timeout=30)
+    if ok or not module_loaded():
         return True, "Driver unloaded"
-    uids = stop_pipewire_holders()
-    nodes = sc0710_video_nodes()
-    if nodes:
-        subprocess.run(elevate(["fuser", "-k", *nodes]),
-                       capture_output=True, timeout=15)
-    time.sleep(1)
-    ok, err = sudo_run(["rmmod", "sc0710"], timeout=30)
-    if not ok:
-        time.sleep(2)
-        ok, err = sudo_run(["rmmod", "sc0710"], timeout=30)
-    start_pipewire(uids)
-    if ok:
-        return True, "Driver unloaded"
-    return False, err or "Module still in use — close capture apps and retry"
+    return False, out or "Module still in use — close capture apps and retry"
 
 
 # linux-cachyos-eac only loads modules signed by CachyOS (Easy Anti-Cheat Linux

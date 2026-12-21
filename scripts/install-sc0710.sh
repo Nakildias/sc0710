@@ -303,69 +303,103 @@ confirm() {
     return 0
 }
 
-# Unload $DRV_NAME if loaded. Plain rmmod first, then PipeWire/WirePlumber-aware
-# unload. Restarts PipeWire when it was stopped. Returns 0 on success, 1 if still loaded.
+# Unload $DRV_NAME without stopping PipeWire, fuser -k, or rmmod -f.
+# Delegates to sc0710_unload_driver_clean when sourced; otherwise performs
+# the same PCI unbind -> poll refcnt==0 -> rmmod sequence inline.
+# Returns 0 on success, 1 if still loaded.
 try_unload_module() {
-    local pw_uids=()
-    local uid pid
+    local drv_dir="/sys/bus/pci/drivers/${DRV_NAME}"
+    local unbind_file="${drv_dir}/unbind"
+    local refcnt_file="/sys/module/${DRV_NAME}/refcnt"
+    local -a bdfs=() nodes=()
+    local bdf refcnt="" i unbind_err=0 n dev
 
-    lsmod | grep -q "$DRV_NAME" || return 0
+    lsmod | grep -q "^${DRV_NAME} " || return 0
 
-    if rmmod "$DRV_NAME" 2>/dev/null; then
-        msg2 "Module unloaded."
-        log "Module unloaded normally"
-        return 0
+    if declare -F sc0710_unload_driver_clean >/dev/null 2>&1; then
+        SC0710_DRV_NAME="$DRV_NAME" sc0710_unload_driver_clean
+        return $?
     fi
 
-    msg2 "Module is in use. Stopping PipeWire and consumers..."
-    log "Module in use, attempting PipeWire-aware unload"
-
-    while read -r pid; do
-        uid=$(stat -c %u "/proc/$pid" 2>/dev/null) || continue
-        pw_uids+=("$uid")
-    done < <(pgrep -x pipewire 2>/dev/null || true)
-
-    for uid in $(printf '%s\n' "${pw_uids[@]}" | sort -u); do
-        sudo -u "#$uid" XDG_RUNTIME_DIR="/run/user/$uid" \
-            systemctl --user stop pipewire.socket pipewire.service wireplumber.service 2>/dev/null || true
+    # Snapshot device nodes owned by $DRV_NAME before unbinding (for diagnostics).
+    for dev in /sys/class/video4linux/video*; do
+        [[ -e "$dev/device/driver" ]] || continue
+        if [[ "$(basename "$(readlink -f "$dev/device/driver" 2>/dev/null || true)")" == "$DRV_NAME" ]]; then
+            nodes+=("/dev/$(basename "$dev")")
+        fi
     done
-
-    for vdev in /dev/video*; do
-        [[ -e "$vdev" ]] && fuser -k "$vdev" >/dev/null 2>&1 || true
-    done
-    for sdev in /dev/snd/*; do
-        [[ -e "$sdev" ]] && fuser -k "$sdev" >/dev/null 2>&1 || true
-    done
-    sleep 1
-
-    if rmmod "$DRV_NAME" 2>/dev/null; then
-        msg2 "Module unloaded successfully."
-        log "Module unloaded after stopping PipeWire"
-    else
-        sleep 2
-        if rmmod "$DRV_NAME" 2>/dev/null; then
-            msg2 "Module unloaded successfully."
-            log "Module unloaded on third attempt"
-        else
-            error "Could not unload the module."
-            echo -e "  Current reference count: $(awk '/sc0710/{print $3}' /proc/modules 2>/dev/null || echo unknown)"
-            lsof /dev/video* /dev/snd/* 2>/dev/null | grep -v "^COMMAND" | sed 's/^/  /' || true
-            for uid in $(printf '%s\n' "${pw_uids[@]}" | sort -u); do
-                sudo -u "#$uid" XDG_RUNTIME_DIR="/run/user/$uid" \
-                    systemctl --user start pipewire.socket 2>/dev/null || true
+    for dev in /sys/class/sound/card*; do
+        [[ -e "$dev/device/driver" ]] || continue
+        if [[ "$(basename "$(readlink -f "$dev/device/driver" 2>/dev/null || true)")" == "$DRV_NAME" ]]; then
+            n="${dev##*/card}"
+            for devnode in /dev/snd/controlC"${n}" /dev/snd/pcmC"${n}"*; do
+                [[ -e "$devnode" ]] && nodes+=("$devnode")
             done
-            return 1
+        fi
+    done
+
+    if [[ -d "$drv_dir" ]]; then
+        if [[ -w "$unbind_file" ]]; then
+            for bdf in "$drv_dir"/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*; do
+                [[ -e "$bdf" ]] || continue
+                bdfs+=("$(basename "$bdf")")
+            done
+            for bdf in "${bdfs[@]}"; do
+                msg2 "Unbinding ${DRV_NAME} PCI device ${bdf}..."
+                log "Unbinding ${DRV_NAME} PCI device ${bdf}"
+                if ! printf '%s\n' "$bdf" > "$unbind_file" 2>/dev/null; then
+                    warning "Failed to unbind ${bdf} from ${DRV_NAME}"
+                    log "Failed to unbind ${bdf} from ${DRV_NAME}"
+                    unbind_err=1
+                fi
+            done
+        else
+            warning "${unbind_file} is not writable (root required?)"
         fi
     fi
 
-    if [[ ${#pw_uids[@]} -gt 0 ]]; then
-        msg2 "Restarting PipeWire..."
-        for uid in $(printf '%s\n' "${pw_uids[@]}" | sort -u); do
-            sudo -u "#$uid" XDG_RUNTIME_DIR="/run/user/$uid" \
-                systemctl --user start pipewire.socket 2>/dev/null || true
-        done
+    for ((i = 0; i <= 60; i++)); do
+        lsmod | grep -q "^${DRV_NAME} " || {
+            msg2 "Module unloaded."
+            log "Module unloaded cleanly via PCI unbind"
+            return 0
+        }
+        if [[ -r "$refcnt_file" ]]; then
+            refcnt=$(tr -d '[:space:]' < "$refcnt_file" 2>/dev/null || echo "")
+            [[ "$refcnt" == "0" ]] && break
+        fi
+        (( i < 60 )) && sleep 0.05
+    done
+
+    if [[ -r "$refcnt_file" ]]; then
+        refcnt=$(tr -d '[:space:]' < "$refcnt_file" 2>/dev/null || echo "")
+    else
+        refcnt=""
     fi
-    return 0
+
+    if [[ -z "$refcnt" || "$refcnt" == "0" ]]; then
+        if rmmod "$DRV_NAME" 2>/dev/null; then
+            msg2 "Module unloaded."
+            log "Module unloaded cleanly via PCI unbind"
+            return 0
+        fi
+        sleep 0.05
+        if rmmod "$DRV_NAME" 2>/dev/null; then
+            msg2 "Module unloaded."
+            log "Module unloaded cleanly via PCI unbind"
+            return 0
+        fi
+    fi
+
+    lsmod | grep -q "^${DRV_NAME} " || return 0
+
+    error "Could not unload ${DRV_NAME} cleanly (refcnt=${refcnt:-unknown}, unbind_err=${unbind_err})."
+    log "Failed to unload ${DRV_NAME} cleanly (refcnt=${refcnt:-unknown}, unbind_err=${unbind_err})"
+    if [[ ${#nodes[@]} -gt 0 ]] && command -v lsof >/dev/null 2>&1; then
+        echo "  Processes still holding ${DRV_NAME} device node(s):"
+        lsof "${nodes[@]}" 2>/dev/null | grep -v "^COMMAND" | sed 's/^/  /' || true
+    fi
+    return 1
 }
 
 prompt_git_branch() {
@@ -921,7 +955,7 @@ fi
 # --- End of the per-distro dependency step; the rest is shared ---
 
 # --- 4. Unload existing module if loaded ---
-if lsmod | grep -q "$DRV_NAME"; then
+if lsmod | grep -q "^${DRV_NAME} "; then
     warning "Module $DRV_NAME is currently loaded."
     if ! try_unload_module; then
         die "A reboot may be required. Alternatively, close all applications and try again."
@@ -936,7 +970,7 @@ msg "Setting up driver source..."
 if [[ -f "$SRC_DIR/Makefile" ]]; then
     if [[ "$FORCE_INSTALL" == "true" ]] || confirm "Previous installation found. Replace it?" "Y"; then
         # If the module is currently loaded, try to unload it first
-        if lsmod | grep -q "$DRV_NAME"; then
+        if lsmod | grep -q "^${DRV_NAME} "; then
             msg2 "Unloading existing module..."
             rmmod "$DRV_NAME" 2>/dev/null || true
         fi
@@ -1330,14 +1364,10 @@ esac
 command -v dkms >/dev/null 2>&1 || { error "DKMS is not installed."; exit 1; }
 check_kernel_consistency
 
-if lsmod | grep -q "$DRV_NAME"; then
+if lsmod | grep -q "^${DRV_NAME} "; then
     warning "Module $DRV_NAME is currently loaded."
     if ! try_unload_module; then
-        if confirm "Force unload now?" "N"; then
-            rmmod -f "$DRV_NAME" 2>/dev/null || { error "Force unload failed."; exit 1; }
-        else
-            die "Cannot proceed while module is in use."
-        fi
+        die "Cannot proceed while module is in use. Close the listed application(s) or reboot and try again."
     fi
 fi
 

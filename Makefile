@@ -83,17 +83,10 @@ load-zc: LOAD_ARGS = zero_copy=1
 load-zc: load
 
 unload:
-	# Plain rmmod refuses while something holds /dev/video* open - that refusal
-	# is the safety net. Never rmmod -f here: force-unloading with an open
-	# capture fd is a use-after-free panic. Note PipeWire/wireplumber holds
-	# video nodes open persistently even with no capture app running; fuser
-	# prints its listing on stderr, so don't silence it.
-	sudo rmmod sc0710 || { \
-		echo "module busy - holders of the video nodes:"; \
-		sudo fuser -v /dev/video* || true; \
-		echo "PipeWire holds nodes without any app open: use scripts/sc0710-cli.sh --unload"; \
-		echo "(stops PipeWire, unloads, restarts it) or close the processes listed above."; \
-		exit 1; }
+	# Zero-disruption unload: PCI-unbind bound sc0710 device(s), poll
+	# /sys/module/sc0710/refcnt (50ms up to 3s) until 0, then rmmod sc0710.
+	# Never rmmod -f and never stop PipeWire/WirePlumber sockets.
+	sudo bash -c 'source "$$1" && sc0710_unload_driver_clean' _ "$(CURDIR)/scripts/sc0710-firmware-lib.sh"
 	sync
 
 tarball:
