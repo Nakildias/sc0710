@@ -225,6 +225,14 @@ module_param(dma_short_desc_detect, int, 0644);
 MODULE_PARM_DESC(dma_short_desc_detect,
 	"Short-descriptor detection: 0=off, 1=detect and count, 2=detect and resync");
 
+unsigned int p010_packed = 2;
+module_param(p010_packed, uint, 0644);
+MODULE_PARM_DESC(p010_packed,
+	"4K Pro P010 wire mode: 0=unpacked 0x0120, "
+	"1=force packed 0x0520 (15.55 MB @ 4K), "
+	"2=auto packed when pixel rate > 265420800 px/s (4K60/1440p120/1440p144, default). "
+	"Takes effect on next stream start.");
+
 static unsigned int card[]  = {[0 ... (SC0710_MAXBOARDS - 1)] = UNSET };
 module_param_array(card,  int, NULL, 0444);
 MODULE_PARM_DESC(card, "card type");
@@ -492,6 +500,10 @@ static int sc0710_proc_state_show(struct seq_file *m, void *v)
 				dev->pixelLineH, dev->pixelLineV);
 			if (dev->fmt) {
 				u32 fsz = sc0710_framesize(dev, dev->fmt);
+				bool p010_packed_active = dev->pixfmt->p010 &&
+					READ_ONCE(dev->p010_dma_packed);
+				u32 dma_fsz = sc0710_dma_framesize(dev, dev->fmt,
+					p010_packed_active);
 
 				seq_printf(m, "   framesize: %d\n", fsz);
 				/* Sustained host-write rate this format demands.
@@ -507,6 +519,12 @@ static int sc0710_proc_state_show(struct seq_file *m, void *v)
 					(dev->pixfmt->fourcc >> 24) & 0xff,
 					dev->fmt->fpsX100 / 100,
 					dev->fmt->fpsX100 % 100);
+				if (dev->pixfmt->p010)
+					seq_printf(m, "   p010 wire: %s (dma_framesize: %u, %llu MB/s wire, param=%u)\n",
+						p010_packed_active ? "packed-0520" : "unpacked-0120",
+						dma_fsz,
+						(u64)dma_fsz * dev->fmt->fpsX100 / 100 / 1000000,
+						READ_ONCE(p010_packed));
 			}
 		} else {
 			seq_printf(m, "        HDMI: no signal\n");
@@ -548,6 +566,10 @@ static int sc0710_proc_state_show(struct seq_file *m, void *v)
 			sc0710_want_hw_tonemap(dev) ? "hw-tonemap" :
 			sc0710_want_sw_tonemap(dev) ? "sw-tonemap" :
 			(sc0710_prefer_hdr_bgr24(dev) ? "passthrough" : "sdr"));
+		if (dev->pixfmt->p010 && !(dev->locked && dev->fmt))
+			seq_printf(m, "   p010 wire: %s (param=%u)\n",
+				READ_ONCE(dev->p010_dma_packed) ? "packed-0520" : "unpacked-0120",
+				READ_ONCE(p010_packed));
 		seq_printf(m, "     procamp: brightness  %d\n", dev->brightness);
 		seq_printf(m, "     procamp: contrast    %d\n", dev->contrast);
 		seq_printf(m, "     procamp: saturation  %d\n", dev->saturation);
@@ -574,6 +596,8 @@ static int sc0710_proc_state_show(struct seq_file *m, void *v)
 			seq_printf(m, "  ch[%d]\n", i);
 			seq_printf(m, "        type: %s\n",
 				ch->mediatype == CHTYPE_VIDEO ? "VIDEO" : "AUDIO");
+			if (ch->mediatype == CHTYPE_VIDEO)
+				seq_printf(m, "    buf_size: %u\n", ch->buf_size);
 			seq_printf(m, "     dma bps: %lld (Mb/ps %lld) (MB/ps %lld)\n",
 				sc0710_things_per_second_query(&ch->bitsPerSecond),
 				sc0710_things_per_second_query(&ch->bitsPerSecond) / 1000000,

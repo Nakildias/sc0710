@@ -112,6 +112,12 @@ extern unsigned int keep_audio_alive;
  * each node at its source's native size. 0: the conveyor path. */
 extern unsigned int clp_demux;
 
+/* P010 wire mode on 4K Pro (p010_packed= module param, runtime writable):
+ * 0 = unpacked 0x0120, 1 = force packed 0x0520 (15.55 MB @ 4K),
+ * 2 = auto-packed when pixel rate > 265420800 px/s (default). */
+extern unsigned int p010_packed;
+#define SC0710_P010_PACKED_PXRATE_THRESHOLD 265420800ULL /* ~265.4 Mpix/s (above 4K30 / 1440p60) */
+
 #define SC0710_MAX_CHANNELS 2
 
 /* A chain contains 1..SC0710_MAX_CHAIN_DESCRIPTORS descriptors,
@@ -729,6 +735,9 @@ struct sc0710_dev {
 	 * needs SC0710_PIPELINE_SETTLE_MS before the stream is started. */
 	u32                        pipeline_last_d0;
 	u32                        pipeline_last_c8;
+	/* Active P010 packed mode 2 flag latched at DMA resize time so pipeline
+	 * regs (0x0520 vs 0x0120), DMA transfer size, and dequeue agree. */
+	bool                       p010_dma_packed;
 	u32                        cable_connected; /* 5V sense: cable physically present */
 	u32                        unlocked_no_timing_count; /* Consecutive polls with no lock and no timing */
 	u32                        lock_dropout_count;       /* 4K Pro: consecutive polls with no lock while previously locked */
@@ -791,6 +800,43 @@ static inline u32 sc0710_framesize(const struct sc0710_dev *dev,
 	const struct sc0710_format *fmt)
 {
 	return fmt ? fmt->width * dev->pixfmt->bpp * fmt->height : 0;
+}
+
+static inline bool sc0710_p010_is_packed_fmt(const struct sc0710_dev *dev,
+	const struct sc0710_format *fmt)
+{
+	unsigned int mode = READ_ONCE(p010_packed);
+
+	if (dev->board != SC0710_BOARD_ELGATEO_4KP || !dev->pixfmt->p010 || !fmt)
+		return false;
+	if (!fmt->width || !fmt->height || (fmt->width & 3))
+		return false;
+	if (mode == 1)
+		return true;
+	if (mode != 2)
+		return false;
+	if (fmt->fpsX100)
+		return (u64)fmt->width * fmt->height * fmt->fpsX100 >
+		       SC0710_P010_PACKED_PXRATE_THRESHOLD * 100ULL;
+	if (fmt->fpsnum && fmt->fpsden)
+		return (u64)fmt->width * fmt->height * fmt->fpsnum >
+		       SC0710_P010_PACKED_PXRATE_THRESHOLD * fmt->fpsden;
+	return false;
+}
+
+static inline bool sc0710_p010_is_packed(const struct sc0710_dev *dev)
+{
+	return sc0710_p010_is_packed_fmt(dev, READ_ONCE(dev->fmt));
+}
+
+static inline u32 sc0710_dma_framesize(const struct sc0710_dev *dev,
+	const struct sc0710_format *fmt, bool p010_packed_active)
+{
+	if (!fmt)
+		return 0;
+	if (dev->pixfmt->p010 && p010_packed_active)
+		return ((fmt->width * 5) >> 2) * (fmt->height * 3 / 2);
+	return fmt->width * dev->pixfmt->bpp * fmt->height;
 }
 
 static inline bool sc0710_clp_demux(const struct sc0710_dev *dev)
@@ -1001,6 +1047,7 @@ int  sc0710_dma_chain_alloc(struct sc0710_dma_channel *ch, int nr, int transfer_
 void sc0710_dma_chain_dump(struct sc0710_dma_channel *ch, struct sc0710_dma_descriptor_chain *chain, int nr);
 void sc0710_copy_resched(void *dst, const void *src, size_t len);
 int sc0710_dma_chain_dq_p010(struct sc0710_dma_descriptor_chain *chain, u8 *dst, u32 width, u32 height);
+int sc0710_dma_chain_dq_p010_packed(struct sc0710_dma_descriptor_chain *chain, u8 *dst, u32 width, u32 height);
 int sc0710_dma_chain_dq_to_ptr(struct sc0710_dma_channel *ch, struct sc0710_dma_descriptor_chain *chain, u8 *dst, int dstlen);
 
 /* -dma-chains.c */

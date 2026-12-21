@@ -944,6 +944,8 @@ static void sc0710_clp_conveyor_link(struct sc0710_dma_channel *ch)
 static void sc0710_dma_dequeue_video(struct sc0710_dma_channel *ch,
 	struct sc0710_dma_descriptor_chain *chain,
 	u32 cached_framesize,
+	u32 cached_dma_framesize,
+	bool cached_p010_packed,
 	u32 cached_width,
 	u32 cached_height,
 	u32 cached_interlaced)
@@ -993,9 +995,9 @@ static void sc0710_dma_dequeue_video(struct sc0710_dma_channel *ch,
 	 * clients renegotiate on the V4L2_EVENT_SOURCE_CHANGE they were sent.
 	 */
 	if (chain->total_transfer_size > 0 &&
-	    cached_framesize != (u32)chain->total_transfer_size) {
-		dprintk(1, "%s() frame size mismatch (%u vs DMA %d) - dropping\n",
-			__func__, cached_framesize, chain->total_transfer_size);
+	    cached_dma_framesize != (u32)chain->total_transfer_size) {
+		dprintk(1, "%s() DMA frame size mismatch (%u vs DMA %d) - dropping\n",
+			__func__, cached_dma_framesize, chain->total_transfer_size);
 		return;
 	}
 
@@ -1184,9 +1186,18 @@ static void sc0710_dma_dequeue_video(struct sc0710_dma_channel *ch,
 		if (src_frame) {
 			sc0710_copy_resched(dst, src_frame, len);
 		} else if (dev->pixfmt->p010) {
-			/* The line regroup needs the whole frame's room. */
-			if (len < source_framesize ||
-			    sc0710_dma_chain_dq_p010(chain, dst, source_w, source_h) < 0) {
+			int dq_rc;
+
+			/* The line regroup/unpack needs the whole V4L2 frame's room. */
+			if (len < source_framesize)
+				dq_rc = -EOVERFLOW;
+			else if (cached_p010_packed)
+				dq_rc = sc0710_dma_chain_dq_p010_packed(chain, dst,
+					source_w, source_h);
+			else
+				dq_rc = sc0710_dma_chain_dq_p010(chain, dst,
+					source_w, source_h);
+			if (dq_rc < 0) {
 				/* Nothing to deliver: back to the head of the
 				 * queue, the next frame tries it again. */
 				client = vb2_get_drv_priv(vb->vb2_queue);
@@ -1742,7 +1753,8 @@ int sc0710_dma_channel_service(struct sc0710_dma_channel *ch)
 	struct sc0710_dma_descriptor_chain *chain;
 	const struct sc0710_format *cached_fmt;
 	struct sc0710_client *zc_client;
-	u32 cached_framesize;
+	u32 cached_framesize, cached_dma_framesize;
+	bool cached_p010_packed;
 	u32 cached_width, cached_height;
 	u32 cached_interlaced;
 	u32 wbm[2];
@@ -1777,7 +1789,9 @@ int sc0710_dma_channel_service(struct sc0710_dma_channel *ch)
 	}
 
 	cached_fmt = READ_ONCE(dev->fmt);
+	cached_p010_packed = dev->pixfmt->p010 && READ_ONCE(dev->p010_dma_packed);
 	cached_framesize = sc0710_framesize(dev, cached_fmt);
+	cached_dma_framesize = sc0710_dma_framesize(dev, cached_fmt, cached_p010_packed);
 	cached_width = cached_fmt ? cached_fmt->width : 0;
 	cached_height = cached_fmt ? cached_fmt->height : 0;
 	cached_interlaced = cached_fmt ? cached_fmt->interlaced : 0;
@@ -1904,13 +1918,19 @@ int sc0710_dma_channel_service(struct sc0710_dma_channel *ch)
 					if (sc0710_want_sw_tonemap(dev)) {
 						sc0710_dma_chain_untarget(chain);
 						sc0710_dma_dequeue_video(ch, chain,
-							cached_framesize, cached_width,
+							cached_framesize,
+							cached_dma_framesize,
+							cached_p010_packed,
+							cached_width,
 							cached_height, cached_interlaced);
 					} else {
 						sc0710_dma_deliver_targeted(ch, chain);
 					}
 				} else {
-					sc0710_dma_dequeue_video(ch, chain, cached_framesize,
+					sc0710_dma_dequeue_video(ch, chain,
+						cached_framesize,
+						cached_dma_framesize,
+						cached_p010_packed,
 						cached_width, cached_height,
 						cached_interlaced);
 				}
@@ -2163,6 +2183,8 @@ int sc0710_dma_channel_resize(struct sc0710_dev *dev, u32 nr, enum sc0710_channe
 {
 	struct sc0710_dma_channel *ch = &dev->channel[nr];
 	const struct sc0710_format *fmt = READ_ONCE(dev->fmt);
+	bool packed = false;
+	u32 dma_framesize = 0;
 	int ret;
 	if (nr >= SC0710_MAX_CHANNELS)
 		return -EINVAL;
@@ -2177,17 +2199,20 @@ int sc0710_dma_channel_resize(struct sc0710_dev *dev, u32 nr, enum sc0710_channe
 		return 0;
 	}
 
-	/* Reuse intact video chains when the desired DMA transfer size is
-	 * unchanged; reallocate cleanly whenever geometry or pixel format
-	 * changes ch->buf_size. */
+	/* Reuse intact video chains when the desired DMA transfer size (which
+	 * differs between unpacked P010 0x0120 and packed P010 0x0520) is
+	 * unchanged; reallocate cleanly whenever geometry, pixel format, or
+	 * p010_packed changes ch->buf_size. */
 	if (ch->mediatype == CHTYPE_VIDEO &&
 	    dev->board != SC0710_BOARD_ELGATO_CAMLINK_PRO) {
-		u32 dma_framesize = sc0710_framesize(dev, fmt);
-		bool intact = ch->pt_cpu &&
-			      ch->buf_size == dma_framesize &&
-			      ch->numDescriptorChains == DMA_TRANSFER_CHAINS;
+		bool intact;
 		u32 ci;
 
+		packed = sc0710_p010_is_packed_fmt(dev, fmt);
+		dma_framesize = sc0710_dma_framesize(dev, fmt, packed);
+		intact = ch->pt_cpu &&
+			 ch->buf_size == dma_framesize &&
+			 ch->numDescriptorChains == DMA_TRANSFER_CHAINS;
 		for (ci = 0; intact && ci < ch->numDescriptorChains; ci++) {
 			if (!ch->chains[ci].enabled ||
 			    ch->chains[ci].total_transfer_size != (int)dma_framesize ||
@@ -2195,15 +2220,23 @@ int sc0710_dma_channel_resize(struct sc0710_dev *dev, u32 nr, enum sc0710_channe
 			    ch->chains[ci].target_buf)
 				intact = false;
 		}
-		if (intact)
+		if (intact) {
+			WRITE_ONCE(dev->p010_dma_packed, packed);
 			return 0;
+		}
 	}
 
 	sc0710_dma_chains_free(ch);
 	sc0710_clp_conveyor_free(ch);
 
-	printk(KERN_INFO "%s channel %d resized for framesize %u\n",
-		dev->name, nr, sc0710_framesize(dev, fmt));
+	if (ch->mediatype == CHTYPE_VIDEO &&
+	    dev->board != SC0710_BOARD_ELGATO_CAMLINK_PRO)
+		printk(KERN_INFO "%s channel %d resized for framesize %u (dma %u%s)\n",
+			dev->name, nr, sc0710_framesize(dev, fmt), dma_framesize,
+			packed ? ", p010 packed-0520" : "");
+	else
+		printk(KERN_INFO "%s channel %d resized for framesize %u\n",
+			dev->name, nr, sc0710_framesize(dev, fmt));
 
 	/* Cam Link Pro video: the conveyor transport replaces the whole-frame
 	 * chains entirely. Its descriptor ring lives in a page table sized
@@ -2238,13 +2271,13 @@ int sc0710_dma_channel_resize(struct sc0710_dev *dev, u32 nr, enum sc0710_channe
 	if (ch->mediatype == CHTYPE_VIDEO) {
 		ch->numDescriptorChains = DMA_TRANSFER_CHAINS;
 		/* When processing starts, tear down the current DMA allocations and
-		 * create new DMA allocation sizes suitable for the detect video frame
-		 * size, which could be much larger or smaller than any previous allocation.
-		 * Video transfers vary and need adjustment.
+		 * create new DMA allocation sizes suitable for the detected video
+		 * wire frame size (smaller than V4L2 sizeimage in packed P010 mode 2).
 		 */
-		ch->buf_size = sc0710_framesize(dev, dev->fmt);
+		ch->buf_size = dma_framesize;
+		WRITE_ONCE(dev->p010_dma_packed, packed);
 		if (sc0710_debug_mode)
-			printk("Resizing channel for size %d\n", ch->buf_size);
+			printk("Resizing channel for size %u\n", ch->buf_size);
 	} else
 	if (ch->mediatype == CHTYPE_AUDIO) {
 		/* Audio always uses a fixed transfer size */
@@ -2262,6 +2295,8 @@ int sc0710_dma_channel_resize(struct sc0710_dev *dev, u32 nr, enum sc0710_channe
 	ch->pt_cpu = dma_alloc_coherent(&dev->pci->dev, ch->pt_size, &ch->pt_dma, GFP_KERNEL);
 	if (ch->pt_cpu == 0) {
 		ch->buf_size = 0;
+		if (ch->mediatype == CHTYPE_VIDEO)
+			WRITE_ONCE(dev->p010_dma_packed, false);
 		printk(KERN_ERR "%s: channel %d DMA resize failed (page table)\n",
 			dev->name, nr);
 		return -ENOMEM;
@@ -2274,6 +2309,8 @@ int sc0710_dma_channel_resize(struct sc0710_dev *dev, u32 nr, enum sc0710_channe
 	if (ret < 0) {
 		sc0710_dma_chains_free(ch);
 		ch->buf_size = 0;
+		if (ch->mediatype == CHTYPE_VIDEO)
+			WRITE_ONCE(dev->p010_dma_packed, false);
 		printk(KERN_ERR "%s: channel %d DMA resize failed (%d); channel unusable until the next resize\n",
 			dev->name, nr, ret);
 		return ret;

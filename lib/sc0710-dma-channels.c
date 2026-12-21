@@ -115,6 +115,12 @@ void sc0710_program_pipeline_regs(struct sc0710_dev *dev)
 	u32 pulse = 0x4300;
 
 	if (dev->pixfmt->p010) {
+		/* Packed 10-bit wire format (0x0520, strobe 0x0720) vs
+		 * unpacked 16-bit wire format (0x0120, strobe 0x0320). Use
+		 * the latched flag so pipeline regs, DMA transfer size, and
+		 * dequeue all agree. */
+		if (READ_ONCE(dev->p010_dma_packed))
+			d0 = 0x0520;
 		pulse = d0 | 0x200;
 		/* 4:2:0 line groups: three wire lines per two picture rows. */
 		c8 = c8 * 3 / 2;
@@ -130,11 +136,14 @@ void sc0710_program_pipeline_regs(struct sc0710_dev *dev)
 
 	sc_write(dev, 0, BAR0_00C8, c8);
 
-	if (dev->board == SC0710_BOARD_ELGATEO_4KP)
+	/* Leave 0xD8 untouched when capturing P010 on 4K Pro. */
+	if (dev->board == SC0710_BOARD_ELGATEO_4KP && !dev->pixfmt->p010)
 		sc_write(dev, 0, BAR0_00D8, 0x438);
 
 	sc_write(dev, 0, BAR0_00D0, d0);
-	sc_write(dev, 0, 0xCC, 0x00000000);
+	/* RMW bit 11 (0x800) instead of unconditionally zeroing 0xCC,
+	 * preserving any other bits. */
+	sc_clr(dev, 0, 0xCC, 0x00000800);
 	if (dev->board != SC0710_BOARD_ELGATEO_4KP)
 		sc_write(dev, 0, BAR0_00DC, 0x00000000);
 	sc_write(dev, 0, BAR0_00D0, pulse);
