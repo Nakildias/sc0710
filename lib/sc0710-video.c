@@ -106,7 +106,7 @@ static const struct kernel_param_ops sc0710_hw_tonemap_ops = {
 module_param_cb(hw_tonemap, &sc0710_hw_tonemap_ops, &hw_tonemap, 0644);
 MODULE_PARM_DESC(hw_tonemap,
 	"Onboard (MCU) HDR→SDR tonemap, MK.2 and 4K Pro: 0=off (frames stay PQ), "
-	"1=auto(HDR-PQ), 2=force, -1=card default (4K Pro: auto, MK.2: off). "
+	"1=auto(HDR-PQ), 2=force, -1=card default (4K Pro: auto for 8-bit, off for P010; MK.2: off). "
 	"Windows prop 722.");
 
 /*
@@ -1478,7 +1478,17 @@ static int vidioc_s_fmt_vid_cap(struct file *file, void *priv, struct v4l2_forma
 	if (dev->board == SC0710_BOARD_ELGATO_CAMLINK_PRO)
 		return 0;
 
-	dev->pixfmt = sc0710_pixfmt_find(dev, f->fmt.pix.pixelformat);
+	{
+		const struct sc0710_pixfmt *old_pf = READ_ONCE(dev->pixfmt);
+		const struct sc0710_pixfmt *new_pf =
+			sc0710_pixfmt_find(dev, f->fmt.pix.pixelformat);
+
+		if (!new_pf)
+			return -EINVAL;
+		WRITE_ONCE(dev->pixfmt, new_pf);
+		if (new_pf != old_pf && !READ_ONCE(dev->disconnected))
+			sc0710_i2c_apply_hdr_pipe(dev);
+	}
 	return 0;
 }
 

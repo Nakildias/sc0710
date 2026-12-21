@@ -720,7 +720,8 @@ struct sc0710_dev {
 	 * active_10bit is what the MCU was last programmed with. */
 	u32                        color_deep;   /* 0/1/2 preference */
 	u32                        active_10bit; /* 0 or 1, applied */
-	/* Last notified HDR pipe state (BGR24 deliver + host/hw tonemap). */
+	/* Last notified HDR pipe state (BGR24 deliver + host/hw tonemap;
+	 * hdr_pipe_hw_tonemap uses 0xff for unknown until synced with MCU). */
 	u8                         hdr_pipe_bgr24;
 	u8                         hdr_pipe_tonemap;
 	u8                         hdr_pipe_hw_tonemap;
@@ -889,9 +890,14 @@ enum sc0710_eotf_e sc0710_effective_eotf(struct sc0710_dev *dev);
 bool sc0710_hdmi_is_hdr(struct sc0710_dev *dev);
 bool sc0710_want_10bit(struct sc0710_dev *dev);
 bool sc0710_has_hw_tonemap(struct sc0710_dev *dev);
+bool sc0710_want_hw_tonemap_for_fmt(struct sc0710_dev *dev,
+	const struct sc0710_pixfmt *pf);
 bool sc0710_want_hw_tonemap(struct sc0710_dev *dev);
+bool sc0710_want_sw_tonemap_for_fmt(struct sc0710_dev *dev,
+	const struct sc0710_pixfmt *pf);
 bool sc0710_want_sw_tonemap(struct sc0710_dev *dev);
 bool sc0710_prefer_hdr_bgr24(struct sc0710_dev *dev);
+bool sc0710_i2c_apply_hdr_pipe(struct sc0710_dev *dev);
 void sc0710_sync_hdr_deliver(struct sc0710_dev *dev);
 void sc0710_sync_hdr_deliver_ex(struct sc0710_dev *dev, bool defer_dma_resync);
 void sc0710_sync_hdr_deliver_all(void);
