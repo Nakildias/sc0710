@@ -36,6 +36,10 @@ PARAM_DIR = "/sys/module/sc0710/parameters"
 PROC_STATE = "/proc/sc0710-state"
 PERSIST_FILE = "/etc/modprobe.d/sc0710-hdr.conf"
 
+# Optional params added in newer driver builds; gracefully skipped for
+# display, writes, and persistence when absent from /sys/module/sc0710/parameters.
+OPTIONAL_PARAMS = {"p010_packed"}
+
 # name -> (label, choices as [(value, text), ...], help)
 PARAMS = [
     ("hw_tonemap", "HW tonemap (MCU)", [
@@ -45,6 +49,13 @@ PARAMS = [
         (2, "Force — MCU tonemap always"),
     ], "MK.2 / 4K Pro onboard HDR→SDR (Windows KS prop 722 → MCU 0x32 sub 0x11). "
        "No CPU cost. Takes priority over SW tonemap."),
+    ("p010_packed", "P010 wire packing", [
+        (0, "Unpacked (0x0120, 3 B/px)"),
+        (1, "Packed (0x0520, 15/8 B/px)"),
+        (2, "Auto (>265 Mpix/s packed, default)"),
+    ], "4K Pro P010 DMA wire format. Default 2 (auto) packs when "
+       "w×h×fps > 265,420,800, cutting PCIe bandwidth by 37.5% "
+       "(e.g. 933 vs 1493 MB/s at 4K60)."),
     ("hdr_bgr24", "BGR24 while HDR", [
         (0, "Off — leave format alone / YUYV default"),
         (1, "Auto — BGR24 while HDR (not tonemapping)"),
@@ -158,6 +169,10 @@ def detect_cards():
     return out
 
 
+def param_exists(name):
+    return os.path.exists(os.path.join(PARAM_DIR, name))
+
+
 def read_param(name):
     raw = _sysread(os.path.join(PARAM_DIR, name))
     if raw == "":
@@ -186,8 +201,13 @@ def write_param_direct(name, value):
 
 
 def write_params_direct(mapping):
+    skipped = []
     for k, v in mapping.items():
+        if k in OPTIONAL_PARAMS and not param_exists(k):
+            skipped.append(k)
+            continue
         write_param_direct(k, v)
+    return skipped
 
 
 def write_persist_file(mapping):
@@ -203,11 +223,17 @@ def write_persist_file(mapping):
 
 def privileged_set(mapping, persist=False):
     """Apply mapping; escalate via pkexec (or sudo, if pkexec is unavailable)."""
+    effective = {
+        k: v for k, v in mapping.items()
+        if not (k in OPTIONAL_PARAMS and not param_exists(k))
+    }
     try:
-        write_params_direct(mapping)
+        write_params_direct(effective)
         if persist:
-            write_persist_file({**read_all_params(), **{
-                k: int(v) for k, v in mapping.items()}})
+            merged = {k: int(v) for k, v in read_all_params().items()
+                      if v is not None}
+            merged.update({k: int(v) for k, v in effective.items()})
+            write_persist_file(merged)
         return True, "Applied."
     except PermissionError:
         pass
@@ -221,7 +247,7 @@ def privileged_set(mapping, persist=False):
     self_path = os.path.realpath(__file__)
     args = [sys.executable, self_path,
             "--persist" if persist else "--set",
-            *[f"{k}={v}" for k, v in mapping.items()]]
+            *[f"{k}={v}" for k, v in effective.items()]]
 
     if _HAVE_PKEXEC:
         # pkexec prompts via the desktop's polkit agent; a single call is enough.
@@ -268,6 +294,10 @@ def live_status_text():
             f"mode: custom (hw={params.get('hw_tonemap')} "
             f"sw={params.get('sw_tonemap')} "
             f"bgr={params.get('hdr_bgr24')})")
+    p010_packed = params.get("p010_packed")
+    if p010_packed is not None:
+        labels = {0: "unpacked (0x0120)", 1: "packed (0x0520)", 2: "auto (>265 Mpix/s)"}
+        parts.append(f"p010_packed: {labels.get(p010_packed, p010_packed)}")
     state = _sysread(PROC_STATE)
     if state:
         for key in ("HDMI:", "colorimetry:", "colorspace:", "color_deep:"):
@@ -284,7 +314,10 @@ def cli_main(argv):
     if argv[0] == "--status":
         print(live_status_text())
         for name, *_ in PARAMS:
-            print(f"  {name}={read_param(name)}")
+            val = read_param(name)
+            if name in OPTIONAL_PARAMS and val is None:
+                continue
+            print(f"  {name}={val}")
         for name, *_ in SLIDERS:
             print(f"  {name}={read_param(name)}")
         return 0 if module_loaded() else 1
@@ -308,10 +341,13 @@ def cli_main(argv):
             sys.stderr.write("sc0710 module not loaded\n")
             return 1
         try:
-            write_params_direct(mapping)
+            skipped = write_params_direct(mapping)
+            for k in skipped:
+                sys.stderr.write(f"note: {k} not exposed by loaded module; skipped\n")
+            effective = {k: v for k, v in mapping.items() if k not in skipped}
             if persist:
                 cur = read_all_params()
-                cur.update(mapping)
+                cur.update(effective)
                 write_persist_file({k: int(v) for k, v in cur.items()
                                    if v is not None})
         except OSError as e:
@@ -363,6 +399,7 @@ def _run_gui(qt):
             self.cards = []
             self.card = None
             self._combos = {}
+            self._param_rows = {}
             self._sliders = {}
             self._build()
             self.refresh_cards()
@@ -418,13 +455,15 @@ def _run_gui(qt):
             adv = W.QGroupBox("Advanced parameters")
             form = W.QFormLayout(adv)
             for name, label, choices, tip in PARAMS:
+                lbl = W.QLabel(f"{label}:")
                 cb = W.QComboBox()
                 for val, text in choices:
                     cb.addItem(text, val)
                 cb.setToolTip(tip)
                 self._combos[name] = cb
+                self._param_rows[name] = (lbl, cb)
                 cb.currentIndexChanged.connect(self._manual_tweak)
-                form.addRow(f"{label}:", cb)
+                form.addRow(lbl, cb)
             root.addWidget(adv)
 
             self._section_slider_names = {}
@@ -573,7 +612,18 @@ def _run_gui(qt):
             for reset_btn, rand_btn in getattr(self, "_section_btns", []):
                 reset_btn.setEnabled(loaded)
                 rand_btn.setEnabled(loaded)
+            self._sync_optional_param_visibility()
             self.refresh_live()
+
+        def _sync_optional_param_visibility(self):
+            for name in OPTIONAL_PARAMS:
+                row = self._param_rows.get(name)
+                if not row:
+                    continue
+                visible = param_exists(name)
+                lbl, cb = row
+                lbl.setVisible(visible)
+                cb.setVisible(visible)
         def _card_changed(self, idx):
             if 0 <= idx < len(self.cards):
                 self.card = self.cards[idx]
@@ -583,12 +633,15 @@ def _run_gui(qt):
             self.live_label.setText(live_status_text())
 
         def reload_from_sysfs(self):
+            self._sync_optional_param_visibility()
             if not module_loaded():
                 self.status.showMessage("Driver not loaded", 4000)
                 self.refresh_live()
                 return
             params = read_all_params()
             for name, cb in self._combos.items():
+                if name in OPTIONAL_PARAMS and not param_exists(name):
+                    continue
                 val = params.get(name)
                 if val is None:
                     continue
@@ -701,8 +754,14 @@ def _run_gui(qt):
             self.apply(persist=False, status_prefix=f"Random: {summary}")
 
         def _current_mapping(self):
-            out = {n: int(self._combos[n].currentData()) for n in self._combos}
+            out = {}
+            for n, cb in self._combos.items():
+                if n in OPTIONAL_PARAMS and not param_exists(n):
+                    continue
+                out[n] = int(cb.currentData())
             for name, (_sl, spin) in self._sliders.items():
+                if name in OPTIONAL_PARAMS and not param_exists(name):
+                    continue
                 out[name] = int(spin.value())
             return out
 
