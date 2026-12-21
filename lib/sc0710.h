@@ -553,9 +553,10 @@ enum sc0710_colorimetry_e
 enum sc0710_colorspace_e
 {
 	CS_UNDEFINED = 0,
-	CS_YUV_YCRCB_422_420, 
+	CS_YUV_YCRCB_422_420,
 	CS_YUV_YCRCB_444,
 	CS_RGB_444,
+	CS_YUV_YCRCB_420,
 };
 
 struct sc0710_format
@@ -725,6 +726,7 @@ struct sc0710_dev {
 	u8                         hdr_pipe_bgr24;
 	u8                         hdr_pipe_tonemap;
 	u8                         hdr_pipe_hw_tonemap;
+	bool                       tx_hpd; /* 4K Pro: MCU 0x32:0x01 bit 0 (TX HPD) */
 
 	/* 0xD0 format / 0xC8 line count last given to the FPGA; a change
 	 * needs SC0710_PIPELINE_SETTLE_MS before the stream is started. */
@@ -923,6 +925,7 @@ extern int tm_bgr_gain;
 extern int tm_bgr_chroma;
 extern int force_eotf;
 bool sc0710_edid_header_valid(const u8 *p);
+size_t sc0710_edid_hf_eeodb_blocks(const u8 *ext);
 int sc0710_i2c_read_hdmi_status(struct sc0710_dev *dev);
 void sc0710_i2c_mcu_scan(struct sc0710_dev *dev);
 extern unsigned int sc0710_mcu_scan;

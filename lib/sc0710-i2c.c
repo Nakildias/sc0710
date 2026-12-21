@@ -763,6 +763,9 @@ int sc0710_i2c_read_hdmi_status(struct sc0710_dev *dev)
 		signal_locked = 0;
 	}
 
+	if (dev->board == SC0710_BOARD_ELGATEO_4KP)
+		dev->tx_hpd = !!(rbuf[0x01] & 0x01);
+
 	if (signal_locked) {
 
 		dev->locked = 1;
@@ -781,7 +784,8 @@ int sc0710_i2c_read_hdmi_status(struct sc0710_dev *dev)
 		switch (rbuf[0x0f]) {
 		case 0x0: dev->colorspace = CS_YUV_YCRCB_422_420; break;
 		case 0x1: dev->colorspace = CS_YUV_YCRCB_444;     break;
-		case 0x2: dev->colorspace = CS_RGB_444;            break;
+		case 0x2: dev->colorspace = CS_RGB_444;           break;
+		case 0x3: dev->colorspace = CS_YUV_YCRCB_420;     break;
 		default:  dev->colorspace = CS_UNDEFINED;
 		}
 
@@ -1490,17 +1494,46 @@ static u8 sc0710_edid_offset_byte(int addr)
 	return ((addr >> 8) & 0x0f) | (addr & 0xf0);
 }
 
+/* Parse a CTA-861 HF-EEODB (extended tag 0x78) at the start of Block 1.
+ * Per CTA-861-H, HF-EEODB must be the first data block in Block 1 and
+ * declares the total number of extension blocks following Block 0.
+ * Returns 0 if absent or malformed. Caller guarantees ext[0..127] readable. */
+size_t sc0710_edid_hf_eeodb_blocks(const u8 *ext)
+{
+	u8 d = ext[2];
+	u8 hdr, tag, blk_len;
+
+	if (ext[0] != 0x02 || ext[1] < 0x03 || d < 4 || d > 127)
+		return 0;
+
+	hdr = ext[4];
+	tag = (hdr >> 5) & 0x07;
+	blk_len = hdr & 0x1f;
+	if (tag != 0x07 || blk_len < 2 || 4 + 1 + blk_len > d)
+		return 0;
+	if (ext[5] != 0x78)
+		return 0;
+
+	return ext[6];
+}
+
 /* A full EDID image is valid when it carries the header magic, is whole
  * 128-byte blocks within the 512-byte EEPROM, declares exactly its own
- * extension blocks in byte 126 (a truncated image would otherwise be
- * zero-padded into "valid" all-zero extensions the source then reads),
- * and every block checksums. */
+ * extension blocks in byte 126 (or via a CTA HF-EEODB override block in
+ * Block 1 when byte 126 is 1), and every block checksums. */
 static bool sc0710_edid_image_valid(const u8 *edid, size_t len)
 {
-	size_t i;
-	bool valid = len >= 128 && len <= 512 && (len % 128) == 0 &&
-		sc0710_edid_header_valid(edid) &&
-		edid[126] == len / 128 - 1;
+	size_t i, ext_blocks;
+	bool valid;
+
+	if (len < 128 || len > 512 || (len % 128) != 0 ||
+	    !sc0710_edid_header_valid(edid))
+		return false;
+
+	ext_blocks = len / 128 - 1;
+	valid = edid[126] == ext_blocks ||
+		(edid[126] == 1 && ext_blocks >= 2 &&
+		 sc0710_edid_hf_eeodb_blocks(edid + 128) == ext_blocks);
 
 	for (i = 0; valid && i < len; i += 128)
 		valid = sc0710_edid_block_checksum(edid + i);
@@ -2565,10 +2598,19 @@ int sc0710_i2c_apply_color_deep(struct sc0710_dev *dev)
 	if (!dev)
 		return -EINVAL;
 
+	/* MK.2 only: on 4K Pro, MCU 0x32:0x00 is unused and 0x01 bit 0 is
+	 * read-only TX HPD driven by the MCU firmware. */
+	if (dev->board != SC0710_BOARD_ELGATEO_4KP60_MK2)
+		return 0;
+
 	want10 = sc0710_want_10bit(dev) ? 1 : 0;
 	hdr = sc0710_hdmi_is_hdr(dev) ? 1 : 0;
 
 	mutex_lock(&dev->signalMutex);
+	if (READ_ONCE(dev->disconnected)) {
+		mutex_unlock(&dev->signalMutex);
+		return -ENODEV;
+	}
 
 	for (sub = 0; sub <= 1; sub++) {
 		wbuf[0] = sub;
