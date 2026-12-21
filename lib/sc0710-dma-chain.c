@@ -105,20 +105,45 @@ int sc0710_dma_chain_dq_p010(struct sc0710_dma_descriptor_chain *chain,
 	u8 *dst, u32 width, u32 height)
 {
 	u32 line = width * 2;
+	u32 pair_y = 2 * line;
+	u32 triplet = 3 * line;
 	u8 *y = dst;
 	u8 *uv = dst + (size_t)line * height;
 	u32 idx = 0, off = 0;
 	u32 g;
 
 	for (g = 0; g < height / 2; g++) {
-		if (!sc0710_dma_chain_read(chain, &idx, &off, y, 2 * line) ||
+		if (idx < chain->numAllocations) {
+			struct sc0710_dma_descriptor_chain_allocation *dca =
+				&chain->allocations[idx];
+
+			if (dca->buf_size - off >= triplet) {
+				const u8 *src = (const u8 *)dca->buf_cpu + off;
+
+				memcpy(y, src, pair_y);
+				memcpy(uv, src + pair_y, line);
+				off += triplet;
+				if (off == dca->buf_size) {
+					idx++;
+					off = 0;
+				}
+				goto next;
+			}
+		}
+		if (!sc0710_dma_chain_read(chain, &idx, &off, y, pair_y) ||
 		    !sc0710_dma_chain_read(chain, &idx, &off, uv, line))
 			return -EOVERFLOW;
-		y += 2 * line;
+next:
+		y += pair_y;
 		uv += line;
-		cond_resched();
+		if ((g & 31) == 31)
+			cond_resched();
 	}
-	return width * 3 * height;
+	if (height & 1) {
+		if (!sc0710_dma_chain_read(chain, &idx, &off, y, line))
+			return -EOVERFLOW;
+	}
+	return (int)((size_t)line * (height + height / 2));
 }
 
 void sc0710_dma_chain_dump(struct sc0710_dma_channel *ch, struct sc0710_dma_descriptor_chain *chain, int nr)

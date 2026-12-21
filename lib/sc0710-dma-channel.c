@@ -2162,11 +2162,12 @@ int sc0710_dma_channel_resize(struct sc0710_dev *dev, u32 nr, enum sc0710_channe
 	enum sc0710_channel_type_e mediatype)
 {
 	struct sc0710_dma_channel *ch = &dev->channel[nr];
+	const struct sc0710_format *fmt = READ_ONCE(dev->fmt);
 	int ret;
 	if (nr >= SC0710_MAX_CHANNELS)
 		return -EINVAL;
 
-	if (!dev->fmt) {
+	if (!fmt) {
 		return -EINVAL;
 	}
 
@@ -2176,11 +2177,33 @@ int sc0710_dma_channel_resize(struct sc0710_dev *dev, u32 nr, enum sc0710_channe
 		return 0;
 	}
 
+	/* Reuse intact video chains when the desired DMA transfer size is
+	 * unchanged; reallocate cleanly whenever geometry or pixel format
+	 * changes ch->buf_size. */
+	if (ch->mediatype == CHTYPE_VIDEO &&
+	    dev->board != SC0710_BOARD_ELGATO_CAMLINK_PRO) {
+		u32 dma_framesize = sc0710_framesize(dev, fmt);
+		bool intact = ch->pt_cpu &&
+			      ch->buf_size == dma_framesize &&
+			      ch->numDescriptorChains == DMA_TRANSFER_CHAINS;
+		u32 ci;
+
+		for (ci = 0; intact && ci < ch->numDescriptorChains; ci++) {
+			if (!ch->chains[ci].enabled ||
+			    ch->chains[ci].total_transfer_size != (int)dma_framesize ||
+			    ch->chains[ci].numAllocations == 0 ||
+			    ch->chains[ci].target_buf)
+				intact = false;
+		}
+		if (intact)
+			return 0;
+	}
+
 	sc0710_dma_chains_free(ch);
 	sc0710_clp_conveyor_free(ch);
 
-	printk(KERN_INFO "%s channel %d resized for framesize %d\n",
-		dev->name, nr, sc0710_framesize(dev, dev->fmt));
+	printk(KERN_INFO "%s channel %d resized for framesize %u\n",
+		dev->name, nr, sc0710_framesize(dev, fmt));
 
 	/* Cam Link Pro video: the conveyor transport replaces the whole-frame
 	 * chains entirely. Its descriptor ring lives in a page table sized
@@ -2238,6 +2261,7 @@ int sc0710_dma_channel_resize(struct sc0710_dev *dev, u32 nr, enum sc0710_channe
 
 	ch->pt_cpu = dma_alloc_coherent(&dev->pci->dev, ch->pt_size, &ch->pt_dma, GFP_KERNEL);
 	if (ch->pt_cpu == 0) {
+		ch->buf_size = 0;
 		printk(KERN_ERR "%s: channel %d DMA resize failed (page table)\n",
 			dev->name, nr);
 		return -ENOMEM;
@@ -2249,6 +2273,7 @@ int sc0710_dma_channel_resize(struct sc0710_dev *dev, u32 nr, enum sc0710_channe
 	ret = sc0710_dma_chains_alloc(ch, ch->buf_size);
 	if (ret < 0) {
 		sc0710_dma_chains_free(ch);
+		ch->buf_size = 0;
 		printk(KERN_ERR "%s: channel %d DMA resize failed (%d); channel unusable until the next resize\n",
 			dev->name, nr, ret);
 		return ret;
