@@ -342,6 +342,9 @@ void sc0710_reset_dma_frame_sync(struct sc0710_dev *dev)
 	 */
 	mutex_lock(&dev->kthread_dma_lock);
 
+	if (READ_ONCE(dev->disconnected))
+		goto out_unlock;
+
 	if (!dev->fmt) {
 		printk(KERN_INFO "%s: No format detected, skipping DMA reset\n", dev->name);
 		goto out_unlock;
@@ -2237,6 +2240,10 @@ int sc0710_i2c_set_hdr_tonemap(struct sc0710_dev *dev, const u8 *lut, int len)
 		return -EINVAL;
 
 	mutex_lock(&dev->signalMutex);
+	if (READ_ONCE(dev->disconnected)) {
+		mutex_unlock(&dev->signalMutex);
+		return -ENODEV;
+	}
 	ret = sc0710_mk2_write_hdr_tonemap(dev, lut, len);
 	mutex_unlock(&dev->signalMutex);
 	return ret;

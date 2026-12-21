@@ -1782,6 +1782,9 @@ static int sc0710_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	dprintk(1, "%s(ch#%d)\n", __func__, ch->nr);
 
+	if (READ_ONCE(dev->disconnected))
+		return -ENODEV;
+
 	/* Ensure status images are generated (safe process context here) */
 	if (use_status_images)
 		generate_status_frames_if_needed(dev);
