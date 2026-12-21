@@ -39,11 +39,12 @@ PERSIST_FILE = "/etc/modprobe.d/sc0710-hdr.conf"
 # name -> (label, choices as [(value, text), ...], help)
 PARAMS = [
     ("hw_tonemap", "HW tonemap (MCU)", [
-        (-1, "Card default — 4K Pro: auto, MK.2: off"),
+        (-1, "Card default (4K Pro: smart — off for P010, on for 8-bit; MK.2: off)"),
         (0, "Off — leave MCU tonemap disabled"),
         (1, "Auto — MCU tonemap while HDMI HDR-PQ"),
         (2, "Force — MCU tonemap always"),
     ], "MK.2 / 4K Pro onboard HDR→SDR (Windows KS prop 722 → MCU 0x32 sub 0x11). "
+       "Default -1 is smart on 4K Pro (off for P010, on for 8-bit HDR-PQ). "
        "No CPU cost. Takes priority over SW tonemap."),
     ("hdr_bgr24", "BGR24 while HDR", [
         (0, "Off — leave format alone / YUYV default"),
@@ -255,19 +256,22 @@ def live_status_text():
     if ver:
         parts.append(f"Driver {ver}")
     params = read_all_params()
-    if params.get("hw_tonemap") in (1, 2):
+    hw = params.get("hw_tonemap")
+    sw = params.get("sw_tonemap")
+    bgr = params.get("hdr_bgr24")
+    if hw in (1, 2):
         parts.append("mode: hardware tonemap (MCU)")
-    elif params.get("sw_tonemap") == 1:
+    elif hw == -1:
+        parts.append("mode: card default (4K Pro: smart P010=off / 8-bit=on; MK.2: off)")
+    elif sw == 1:
         parts.append("mode: software tonemap (CPU)")
-    elif params.get("hdr_bgr24") == 1 and params.get("sw_tonemap") == 0:
+    elif bgr == 1 and sw == 0:
         parts.append("mode: HDR passthrough")
-    elif params.get("hdr_bgr24") == 0 and params.get("sw_tonemap") == 0:
+    elif bgr == 0 and sw == 0:
         parts.append("mode: SDR-only")
     else:
         parts.append(
-            f"mode: custom (hw={params.get('hw_tonemap')} "
-            f"sw={params.get('sw_tonemap')} "
-            f"bgr={params.get('hdr_bgr24')})")
+            f"mode: custom (hw={hw} sw={sw} bgr={bgr})")
     state = _sysread(PROC_STATE)
     if state:
         for key in ("HDMI:", "colorimetry:", "colorspace:", "color_deep:"):
