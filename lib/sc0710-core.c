@@ -547,7 +547,9 @@ static int sc0710_proc_state_show(struct seq_file *m, void *v)
 			(dev->pixfmt->rgb ? "BGR24" : "YUYV"),
 			sc0710_want_hw_tonemap(dev) ? "hw-tonemap" :
 			sc0710_want_sw_tonemap(dev) ? "sw-tonemap" :
-			(sc0710_prefer_hdr_bgr24(dev) ? "passthrough" : "sdr"));
+			((sc0710_prefer_hdr_bgr24(dev) ||
+			  (dev->pixfmt->p010 && sc0710_hdmi_is_hdr(dev))) ?
+			 "passthrough" : "sdr"));
 		seq_printf(m, "     procamp: brightness  %d\n", dev->brightness);
 		seq_printf(m, "     procamp: contrast    %d\n", dev->contrast);
 		seq_printf(m, "     procamp: saturation  %d\n", dev->saturation);

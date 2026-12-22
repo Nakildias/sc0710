@@ -427,32 +427,62 @@ ONBOARD_TONEMAP_CARDS = (0x000e, 0x0012)  # 4K60 Pro MK.2, 4K Pro
 HW_TONEMAP_DEFAULT_ON = (0x0012,)  # 4K Pro
 
 
-def has_onboard_tonemap():
-    return any(c["subsys"] in ONBOARD_TONEMAP_CARDS for c in detect_cards())
+def has_onboard_tonemap(card=None, cards=None):
+    if card is not None:
+        return card["subsys"] in ONBOARD_TONEMAP_CARDS
+    target = detect_cards() if cards is None else cards
+    return bool(target) and all(
+        c["subsys"] in ONBOARD_TONEMAP_CARDS for c in target)
 
 
-def effective_hw_tonemap(hw):
+def _cards_mixed_hw_default(cards):
+    if len(cards) <= 1:
+        return False
+    flags = {c["subsys"] in HW_TONEMAP_DEFAULT_ON for c in cards}
+    return len(flags) > 1
+
+
+def effective_hw_tonemap(hw, card=None, deliver=None, cards=None):
     """Resolve hw_tonemap=-1 (card default) the way the driver does:
-    auto (1) on the 4K Pro, off (0) on every other card."""
+    4K Pro smart default (off for P010, auto/on for 8-bit), off on other cards.
+    Returns None when multiple cards have mixed defaults and no single card is given."""
     if hw >= 0:
         return hw
-    if any(c["subsys"] in HW_TONEMAP_DEFAULT_ON for c in detect_cards()):
+    target = [card] if card is not None else (
+        detect_cards() if cards is None else cards)
+    if not target:
+        return 0
+    if _cards_mixed_hw_default(target):
+        return None
+    if all(c["subsys"] in HW_TONEMAP_DEFAULT_ON for c in target):
+        if deliver and deliver.upper().startswith("P010"):
+            return 0
         return 1
     return 0
 
 
-def current_hdr_mode():
+def current_hdr_mode(card=None, deliver=None, cards=None):
     """Return (mode_key, prefer_sw) for the HDR dropdown + checkbox.
 
     Auto (prefer HW) and Hardware tonemap both write hw=1/sw=0.
     Auto (prefer SW) and Software tonemap both write hw=0/sw=1.
     Use the remembered GUI choice when it still matches those params.
-    hw_tonemap=-1 (card default) is resolved to what the driver does with it.
+    hw_tonemap=-1 (card default) is resolved per card (or returns (None, False)
+    when multiple cards with different defaults are present).
     """
-    hw = effective_hw_tonemap(param_int("hw_tonemap"))
+    hw_raw = param_int("hw_tonemap")
+    hw = effective_hw_tonemap(hw_raw, card=card, deliver=deliver, cards=cards)
+    if hw is None:
+        return None, False
     sw = param_int("sw_tonemap")
     bgr = param_int("hdr_bgr24")
     remembered, rem_prefer = load_hdr_ui_choice()
+
+    if hw_raw == -1 and hw == 0 and sw == 0 and bgr == 0:
+        target = [card] if card is not None else (
+            detect_cards() if cards is None else cards)
+        if target and all(c["subsys"] in HW_TONEMAP_DEFAULT_ON for c in target):
+            return "auto", False
 
     if bgr == 1 and sw == 0 and hw == 0:
         return "pass", False
@@ -474,16 +504,16 @@ def current_hdr_mode():
     if sw in (1, 2) and hw == 0:
         return "sw", False
     # The onboard map wins over the host one in the driver, whatever
-    # sw_tonemap / hdr_bgr24 say (the 4K Pro's defaults land here).
-    if hw in (1, 2) and has_onboard_tonemap():
+    # sw_tonemap / hdr_bgr24 say (the 4K Pro's 8-bit defaults land here).
+    if hw in (1, 2) and has_onboard_tonemap(card=card, cards=cards):
         if remembered == "auto" and not rem_prefer:
             return "auto", False
         return "hw", False
     return None, False
 
 
-def current_hdr_mode_key():
-    key, _ = current_hdr_mode()
+def current_hdr_mode_key(card=None, deliver=None, cards=None):
+    key, _ = current_hdr_mode(card=card, deliver=deliver, cards=cards)
     return key
 
 
@@ -933,8 +963,8 @@ def _run_gui(qt):
             self.hdr_prefer_sw_cb = W.QCheckBox("Prefer software tonemap")
             self.hdr_prefer_sw_cb.setToolTip(
                 "When Auto is selected: use host CPU tonemap instead of the "
-                "card's onboard tonemap (MK.2 / 4K Pro MCU; hardware "
-                "tonemap is the default)")
+                "card's onboard tonemap (4K Pro card default -1 is smart: "
+                "off for P010, on for 8-bit HDR-PQ)")
             self.hdr_prefer_sw_cb.toggled.connect(self._hdr_prefer_sw_changed)
             se.addRow("", self.hdr_prefer_sw_cb)
             rl.addWidget(sett)
@@ -1060,11 +1090,22 @@ def _run_gui(qt):
             idx = self.timing_box.findData(pt)
             if idx >= 0:
                 self.timing_box.setCurrentIndex(idx)
-            hk, prefer_sw = current_hdr_mode()
+            active_card = cards[0] if len(cards) == 1 else None
+            hk, prefer_sw = current_hdr_mode(
+                card=active_card, deliver=state.get("deliver"), cards=cards)
             if hk:
                 idx = self.hdr_box.findData(hk)
                 if idx >= 0:
                     self.hdr_box.setCurrentIndex(idx)
+                self.hdr_box.setToolTip(
+                    "Auto: tonemap when HDMI is HDR-PQ (4K Pro -1: off for P010), "
+                    "plain SDR when it is not")
+            elif loaded and param_int("hw_tonemap") == -1 and _cards_mixed_hw_default(cards):
+                self.hdr_box.setCurrentIndex(-1)
+                self.hdr_box.setToolTip(
+                    "Mixed cards detected with hw_tonemap=-1 (card default): "
+                    "4K Pro defaults to smart auto, other cards default to off. "
+                    "Use HDR / tonemap… to inspect or set explicitly.")
             self.hdr_prefer_sw_cb.setChecked(prefer_sw)
             self._hdr_mode_ui()
             self._suppress = False

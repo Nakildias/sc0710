@@ -766,6 +766,9 @@ int sc0710_i2c_read_hdmi_status(struct sc0710_dev *dev)
 		signal_locked = 0;
 	}
 
+	if (dev->board == SC0710_BOARD_ELGATEO_4KP)
+		dev->tx_hpd = !!(rbuf[0x01] & 0x01);
+
 	if (signal_locked) {
 
 		dev->locked = 1;
@@ -784,7 +787,8 @@ int sc0710_i2c_read_hdmi_status(struct sc0710_dev *dev)
 		switch (rbuf[0x0f]) {
 		case 0x0: dev->colorspace = CS_YUV_YCRCB_422_420; break;
 		case 0x1: dev->colorspace = CS_YUV_YCRCB_444;     break;
-		case 0x2: dev->colorspace = CS_RGB_444;            break;
+		case 0x2: dev->colorspace = CS_RGB_444;           break;
+		case 0x3: dev->colorspace = CS_YUV_YCRCB_420;     break;
 		default:  dev->colorspace = CS_UNDEFINED;
 		}
 
@@ -1493,17 +1497,46 @@ static u8 sc0710_edid_offset_byte(int addr)
 	return ((addr >> 8) & 0x0f) | (addr & 0xf0);
 }
 
+/* Parse a CTA-861 HF-EEODB (extended tag 0x78) at the start of Block 1.
+ * Per CTA-861-H, HF-EEODB must be the first data block in Block 1 and
+ * declares the total number of extension blocks following Block 0.
+ * Returns 0 if absent or malformed. Caller guarantees ext[0..127] readable. */
+size_t sc0710_edid_hf_eeodb_blocks(const u8 *ext)
+{
+	u8 d = ext[2];
+	u8 hdr, tag, blk_len;
+
+	if (ext[0] != 0x02 || ext[1] < 0x03 || d < 4 || d > 127)
+		return 0;
+
+	hdr = ext[4];
+	tag = (hdr >> 5) & 0x07;
+	blk_len = hdr & 0x1f;
+	if (tag != 0x07 || blk_len < 2 || 4 + 1 + blk_len > d)
+		return 0;
+	if (ext[5] != 0x78)
+		return 0;
+
+	return ext[6];
+}
+
 /* A full EDID image is valid when it carries the header magic, is whole
  * 128-byte blocks within the 512-byte EEPROM, declares exactly its own
- * extension blocks in byte 126 (a truncated image would otherwise be
- * zero-padded into "valid" all-zero extensions the source then reads),
- * and every block checksums. */
+ * extension blocks in byte 126 (or via a CTA HF-EEODB override block in
+ * Block 1 when byte 126 is 1), and every block checksums. */
 static bool sc0710_edid_image_valid(const u8 *edid, size_t len)
 {
-	size_t i;
-	bool valid = len >= 128 && len <= 512 && (len % 128) == 0 &&
-		sc0710_edid_header_valid(edid) &&
-		edid[126] == len / 128 - 1;
+	size_t i, ext_blocks;
+	bool valid;
+
+	if (len < 128 || len > 512 || (len % 128) != 0 ||
+	    !sc0710_edid_header_valid(edid))
+		return false;
+
+	ext_blocks = len / 128 - 1;
+	valid = edid[126] == ext_blocks ||
+		(edid[126] == 1 && ext_blocks >= 2 &&
+		 sc0710_edid_hf_eeodb_blocks(edid + 128) == ext_blocks);
 
 	for (i = 0; valid && i < len; i += 128)
 		valid = sc0710_edid_block_checksum(edid + i);
@@ -2253,10 +2286,32 @@ int sc0710_i2c_set_hdr_tonemap(struct sc0710_dev *dev, const u8 *lut, int len)
  * Windows XET_HDMI_HDR_TO_SDR (KS prop 722): write MCU 7-bit addr 0x32
  * subaddress 0x11 = 0 (passthrough) or 1 (onboard HDR→SDR). The card uses a
  * firmware-baked curve — this is NOT the optional 1024-byte fn 0x63 LUT.
+ * Caller holds signalMutex.
  */
-int sc0710_i2c_apply_hw_tonemap(struct sc0710_dev *dev, int enable)
+static int __sc0710_i2c_apply_hw_tonemap_locked(struct sc0710_dev *dev, int enable)
 {
 	u8 wbuf[2];
+	int ret;
+
+	if (READ_ONCE(dev->disconnected))
+		return -ENODEV;
+
+	wbuf[0] = 0x11;
+	wbuf[1] = enable ? 1 : 0;
+
+	ret = sc0710_i2c_write(dev, I2C_DEV__ARM_MCU, wbuf, sizeof(wbuf));
+	if (ret < 0) {
+		printk_ratelimited(KERN_WARNING "%s: hw_tonemap MCU 0x11=%u failed (%d)\n",
+				   dev->name, wbuf[1], ret);
+		return ret;
+	}
+	printk(KERN_INFO "%s: hw_tonemap MCU 0x11=%u (%s)\n",
+	       dev->name, wbuf[1], enable ? "on" : "off");
+	return 0;
+}
+
+int sc0710_i2c_apply_hw_tonemap(struct sc0710_dev *dev, int enable)
+{
 	int ret;
 
 	if (!dev)
@@ -2264,20 +2319,10 @@ int sc0710_i2c_apply_hw_tonemap(struct sc0710_dev *dev, int enable)
 	if (!sc0710_has_hw_tonemap(dev))
 		return -ENODEV;
 
-	wbuf[0] = 0x11;
-	wbuf[1] = enable ? 1 : 0;
-
 	mutex_lock(&dev->signalMutex);
-	ret = sc0710_i2c_write(dev, I2C_DEV__ARM_MCU, wbuf, sizeof(wbuf));
+	ret = __sc0710_i2c_apply_hw_tonemap_locked(dev, enable);
 	mutex_unlock(&dev->signalMutex);
-	if (ret < 0) {
-		printk(KERN_WARNING "%s: hw_tonemap MCU 0x11=%u failed (%d)\n",
-		       dev->name, wbuf[1], ret);
-		return ret;
-	}
-	printk(KERN_INFO "%s: hw_tonemap MCU 0x11=%u (%s)\n",
-	       dev->name, wbuf[1], enable ? "on" : "off");
-	return 0;
+	return ret;
 }
 
 enum sc0710_eotf_e sc0710_effective_eotf(struct sc0710_dev *dev)
@@ -2320,23 +2365,27 @@ bool sc0710_has_hw_tonemap(struct sc0710_dev *dev)
 		       dev->board == SC0710_BOARD_ELGATEO_4KP);
 }
 
-/* hw_tonemap with the card default resolved. The 4K Pro defaults to auto:
- * that is the state the card powers up in, it costs no CPU, and it keeps the
- * host map off frames the card has already mapped. */
-static int sc0710_hw_tonemap_mode(struct sc0710_dev *dev)
+/* hw_tonemap with the card default resolved. On the 4K Pro, smart auto
+ * disables onboard HDR->SDR tonemapping for P010 (untouched 10-bit HDR10)
+ * and keeps it on for 8-bit formats (YUYV/BGR24) while HDR-PQ is present. */
+static int sc0710_hw_tonemap_mode_for_fmt(const struct sc0710_dev *dev,
+	const struct sc0710_pixfmt *pf)
 {
 	if (hw_tonemap >= 0)
 		return hw_tonemap;
-	return dev && dev->board == SC0710_BOARD_ELGATEO_4KP ? 1 : 0;
+	if (dev && dev->board == SC0710_BOARD_ELGATEO_4KP)
+		return (pf && pf->p010) ? 0 : 1;
+	return 0;
 }
 
-bool sc0710_want_hw_tonemap(struct sc0710_dev *dev)
+bool sc0710_want_hw_tonemap_for_fmt(struct sc0710_dev *dev,
+	const struct sc0710_pixfmt *pf)
 {
 	enum sc0710_eotf_e e;
-	int mode = sc0710_hw_tonemap_mode(dev);
+	int mode = sc0710_hw_tonemap_mode_for_fmt(dev, pf);
 
 	if (mode == 2)
-		return true;
+		return sc0710_has_hw_tonemap(dev);
 	if (mode != 1 || !dev)
 		return false;
 	if (!sc0710_has_hw_tonemap(dev))
@@ -2346,12 +2395,22 @@ bool sc0710_want_hw_tonemap(struct sc0710_dev *dev)
 	return e == EOTF_HDR_PQ;
 }
 
-bool sc0710_want_sw_tonemap(struct sc0710_dev *dev)
+bool sc0710_want_hw_tonemap(struct sc0710_dev *dev)
+{
+	return sc0710_want_hw_tonemap_for_fmt(dev,
+		dev ? READ_ONCE(dev->pixfmt) : NULL);
+}
+
+bool sc0710_want_sw_tonemap_for_fmt(struct sc0710_dev *dev,
+	const struct sc0710_pixfmt *pf)
 {
 	enum sc0710_eotf_e e;
 
+	/* No CPU tonemapper exists for P010. */
+	if (pf && pf->p010)
+		return false;
 	/* MCU owns the map — do not also burn CPU. */
-	if (sc0710_want_hw_tonemap(dev))
+	if (sc0710_want_hw_tonemap_for_fmt(dev, pf))
 		return false;
 	if (sw_tonemap == 2)
 		return true;
@@ -2362,17 +2421,86 @@ bool sc0710_want_sw_tonemap(struct sc0710_dev *dev)
 	return e == EOTF_HDR_PQ;
 }
 
-bool sc0710_prefer_hdr_bgr24(struct sc0710_dev *dev)
+bool sc0710_want_sw_tonemap(struct sc0710_dev *dev)
+{
+	return sc0710_want_sw_tonemap_for_fmt(dev,
+		dev ? READ_ONCE(dev->pixfmt) : NULL);
+}
+
+static bool sc0710_prefer_hdr_bgr24_for_fmt(struct sc0710_dev *dev,
+	const struct sc0710_pixfmt *pf)
 {
 	if (!hdr_bgr24)
 		return false;
 	/* Tonemapped frames are SDR — do not flip to HDR-tagged BGR24. */
-	if (sc0710_want_hw_tonemap(dev) || sc0710_want_sw_tonemap(dev))
+	if (sc0710_want_hw_tonemap_for_fmt(dev, pf) ||
+	    sc0710_want_sw_tonemap_for_fmt(dev, pf))
 		return false;
 	/* 2 = force whenever color_deep wants 10-bit; 1 = only while HDMI HDR. */
 	if (hdr_bgr24 >= 2)
 		return sc0710_want_10bit(dev);
 	return sc0710_hdmi_is_hdr(dev);
+}
+
+bool sc0710_prefer_hdr_bgr24(struct sc0710_dev *dev)
+{
+	return sc0710_prefer_hdr_bgr24_for_fmt(dev,
+		dev ? READ_ONCE(dev->pixfmt) : NULL);
+}
+
+/* Synchronize MCU onboard tonemap (0x32:0x11) and cached HDR pipe state
+ * without changing dev->pixfmt or resizing DMA. Safe to call from
+ * vidioc_s_fmt_vid_cap() (lock order: v4l2_lock -> signalMutex).
+ * Returns true if any cached HDR pipe state changed. */
+bool sc0710_i2c_apply_hdr_pipe(struct sc0710_dev *dev)
+{
+	const struct sc0710_pixfmt *pf;
+	u8 want_bgr, want_tm, want_hw;
+	bool changed = false;
+
+	if (!dev)
+		return false;
+
+	mutex_lock(&dev->signalMutex);
+	if (READ_ONCE(dev->disconnected)) {
+		mutex_unlock(&dev->signalMutex);
+		return false;
+	}
+
+	pf = READ_ONCE(dev->pixfmt);
+	want_hw = sc0710_want_hw_tonemap_for_fmt(dev, pf) ? 1 : 0;
+	want_tm = sc0710_want_sw_tonemap_for_fmt(dev, pf) ? 1 : 0;
+	want_bgr = sc0710_prefer_hdr_bgr24_for_fmt(dev, pf) ? 1 : 0;
+
+	if (dev->hdr_pipe_hw_tonemap != want_hw) {
+		if (!sc0710_has_hw_tonemap(dev) ||
+		    __sc0710_i2c_apply_hw_tonemap_locked(dev, want_hw) == 0) {
+			dev->hdr_pipe_hw_tonemap = want_hw;
+			changed = true;
+		}
+	}
+
+	if (dev->hdr_pipe_bgr24 != want_bgr ||
+	    dev->hdr_pipe_tonemap != want_tm) {
+		dev->hdr_pipe_bgr24 = want_bgr;
+		dev->hdr_pipe_tonemap = want_tm;
+		changed = true;
+	}
+	mutex_unlock(&dev->signalMutex);
+
+	if (changed) {
+		bool p010_pass = pf && pf->p010 && sc0710_hdmi_is_hdr(dev);
+
+		printk(KERN_INFO "%s: HDR pipe → %s (%s)\n",
+		       dev->name,
+		       want_hw ? "hw-tonemap" :
+		       (want_tm ? "sw-tonemap" :
+			((want_bgr || p010_pass) ? "passthrough" : "raw")),
+		       (pf && pf->p010) ? "P010" :
+		       ((pf && pf->rgb) ? "BGR24" : "YUYV"));
+	}
+
+	return changed;
 }
 
 void sc0710_sync_hdr_deliver(struct sc0710_dev *dev)
@@ -2395,23 +2523,15 @@ void sc0710_sync_hdr_deliver_ex(struct sc0710_dev *dev, bool defer_dma_resync)
 	const struct sc0710_pixfmt *want_pf;
 	const struct sc0710_pixfmt *old_pf;
 	u8 want_bgr;
-	u8 want_tm;
-	u8 want_hw;
 	bool changed = false;
 	bool pipe_changed = false;
 	bool streaming = false;
 	int i;
 
-	if (!dev)
+	if (!dev || READ_ONCE(dev->disconnected))
 		return;
 
-	want_hw = sc0710_want_hw_tonemap(dev) ? 1 : 0;
-	want_tm = sc0710_want_sw_tonemap(dev) ? 1 : 0;
 	want_bgr = sc0710_prefer_hdr_bgr24(dev) ? 1 : 0;
-
-	/* Software/passthrough must not run on top of a live MCU map. */
-	if (want_tm)
-		want_hw = 0;
 
 	for (i = 0; i < SC0710_MAX_CHANNELS; i++) {
 		struct sc0710_dma_channel *ch = &dev->channel[i];
@@ -2423,51 +2543,33 @@ void sc0710_sync_hdr_deliver_ex(struct sc0710_dev *dev, bool defer_dma_resync)
 		}
 	}
 
-	old_pf = dev->pixfmt;
+	old_pf = READ_ONCE(dev->pixfmt);
 	want_pf = old_pf;
 	/* Only auto-pick BGR24 for HDR passthrough. Tonemap leaves the
 	 * negotiated format alone so 4:4:4 stays 4:4:4, and a client that
 	 * chose P010 already has an HDR-capable format. */
-	if (!streaming && want_bgr && !old_pf->p010)
+	if (!streaming && want_bgr && old_pf && !old_pf->p010)
 		want_pf = &sc0710_pixfmts[1]; /* BGR24 */
 
 	if (want_pf != old_pf) {
-		dev->pixfmt = want_pf;
+		WRITE_ONCE(dev->pixfmt, want_pf);
 		changed = true;
 		pipe_changed = true;
 		if (!streaming) {
 			mutex_lock(&dev->kthread_dma_lock);
-			sc0710_dma_channels_resize(dev);
+			if (!READ_ONCE(dev->disconnected))
+				sc0710_dma_channels_resize(dev);
 			mutex_unlock(&dev->kthread_dma_lock);
 		}
 	}
 
-	if (dev->hdr_pipe_hw_tonemap != want_hw) {
-		if (sc0710_has_hw_tonemap(dev))
-			sc0710_i2c_apply_hw_tonemap(dev, want_hw);
-		dev->hdr_pipe_hw_tonemap = want_hw;
+	if (sc0710_i2c_apply_hdr_pipe(dev)) {
 		changed = true;
 		pipe_changed = true;
 	}
 
-	if (dev->hdr_pipe_bgr24 != want_bgr ||
-	    dev->hdr_pipe_tonemap != want_tm) {
-		dev->hdr_pipe_bgr24 = want_bgr;
-		dev->hdr_pipe_tonemap = want_tm;
-		changed = true;
-		pipe_changed = true;
-	}
-
-	if (!changed)
+	if (!changed || READ_ONCE(dev->disconnected))
 		return;
-
-	printk(KERN_INFO "%s: HDR pipe → %s (%s)\n",
-	       dev->name,
-	       want_hw ? "hw-tonemap" :
-	       (want_tm ? "sw-tonemap" :
-		(want_bgr ? "passthrough" : "raw")),
-	       dev->pixfmt->p010 ? "P010" :
-	       (dev->pixfmt->rgb ? "BGR24" : "YUYV"));
 
 	if (!defer_dma_resync && streaming && pipe_changed) {
 		printk(KERN_INFO "%s: Pipeline change during capture — full DMA resync\n",
@@ -2475,7 +2577,7 @@ void sc0710_sync_hdr_deliver_ex(struct sc0710_dev *dev, bool defer_dma_resync)
 		sc0710_reset_dma_frame_sync(dev);
 	}
 
-	if (!defer_dma_resync)
+	if (!defer_dma_resync && !READ_ONCE(dev->disconnected))
 		sc0710_video_notify_source_change(dev);
 }
 
@@ -2503,10 +2605,19 @@ int sc0710_i2c_apply_color_deep(struct sc0710_dev *dev)
 	if (!dev)
 		return -EINVAL;
 
+	/* MK.2 only: on 4K Pro, MCU 0x32:0x00 is unused and 0x01 bit 0 is
+	 * read-only TX HPD driven by the MCU firmware. */
+	if (dev->board != SC0710_BOARD_ELGATEO_4KP60_MK2)
+		return 0;
+
 	want10 = sc0710_want_10bit(dev) ? 1 : 0;
 	hdr = sc0710_hdmi_is_hdr(dev) ? 1 : 0;
 
 	mutex_lock(&dev->signalMutex);
+	if (READ_ONCE(dev->disconnected)) {
+		mutex_unlock(&dev->signalMutex);
+		return -ENODEV;
+	}
 
 	for (sub = 0; sub <= 1; sub++) {
 		wbuf[0] = sub;
@@ -2575,9 +2686,40 @@ int sc0710_i2c_apply_color_deep(struct sc0710_dev *dev)
 	return 0;
 }
 
+/* Read actual MCU 0x32:0x11 state and write want_hw when unknown or mismatched
+ * (4K Pro powers up with 0x11=1, so cold-boot hw_tonemap=0 must write 0).
+ * Caller holds signalMutex. */
+static void __sc0710_i2c_sync_hw_tonemap_init_locked(struct sc0710_dev *dev)
+{
+	u8 reg = 0x11;
+	u8 cur = 0;
+	u8 want_hw;
+	int ret;
+
+	if (!sc0710_has_hw_tonemap(dev))
+		return;
+
+	dev->hdr_pipe_hw_tonemap = 0xff;
+	ret = __sc0710_i2c_writeread(dev, I2C_DEV__ARM_MCU, &reg, 1, &cur, 1);
+	if (ret == 0)
+		dev->hdr_pipe_hw_tonemap = cur ? 1 : 0;
+	else
+		printk(KERN_WARNING "%s: hw_tonemap init read of MCU 0x11 failed (%d)\n",
+		       dev->name, ret);
+
+	want_hw = sc0710_want_hw_tonemap_for_fmt(dev, READ_ONCE(dev->pixfmt)) ? 1 : 0;
+	if (dev->hdr_pipe_hw_tonemap != want_hw) {
+		if (__sc0710_i2c_apply_hw_tonemap_locked(dev, want_hw) == 0)
+			dev->hdr_pipe_hw_tonemap = want_hw;
+	}
+}
+
 int sc0710_i2c_initialize(struct sc0710_dev *dev)
 {
 	int ret;
+
+	/* Unknown until verified against MCU 0x32:0x11. */
+	dev->hdr_pipe_hw_tonemap = 0xff;
 
 	if (dev->board == SC0710_BOARD_ELGATEO_4KP60_MK2) {
 		/* The edid= boot parameter loads from /lib/firmware and targets the
@@ -2596,6 +2738,7 @@ int sc0710_i2c_initialize(struct sc0710_dev *dev)
 		if (__sc0710_mk2_set_edid_source(dev, SC0710_EDID_SOURCE_INTERNAL) < 0)
 			printk(KERN_WARNING "%s: could not select the internal EDID source\n",
 				dev->name);
+		__sc0710_i2c_sync_hw_tonemap_init_locked(dev);
 		mutex_unlock(&dev->signalMutex);
 		sc0710_i2c_apply_color_deep(dev);
 		return 0;
@@ -2639,6 +2782,8 @@ int sc0710_i2c_initialize(struct sc0710_dev *dev)
 		/* Write factory EDID if the EEPROM header is missing/corrupt */
 		sc0710_write_factory_edid(dev);
 	}
+
+	__sc0710_i2c_sync_hw_tonemap_init_locked(dev);
 
 	mutex_unlock(&dev->signalMutex);
 
