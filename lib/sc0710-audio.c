@@ -64,17 +64,38 @@ static void sc0710_audio_push_frames(struct sc0710_audio_dev *chip,
 	if (!period_size)
 		return;
 
-	for (i = 0; i < samples; i++) {
-		u32 *dst = (u32 *)(runtime->dma_area + chip->buffer_ptr * 4);
+	{
+		unsigned int rem = samples;
+		unsigned int pos = 0;
 
-		if (silence)
-			*dst = 0;
-		else
-			*dst = *(const u32 *)(src + (i * stride_bytes));
+		while (rem) {
+			unsigned int chunk;
+			u8 *dst;
 
-		chip->buffer_ptr++;
-		if (chip->buffer_ptr >= runtime->buffer_size)
-			chip->buffer_ptr = 0;
+			if (chip->buffer_ptr >= runtime->buffer_size)
+				chip->buffer_ptr = 0;
+			chunk = min_t(unsigned int, rem,
+				      runtime->buffer_size - chip->buffer_ptr);
+			dst = runtime->dma_area + chip->buffer_ptr * 4;
+
+			if (silence) {
+				memset(dst, 0, chunk * 4);
+			} else if (stride_bytes == 4) {
+				memcpy(dst, src + pos * 4, chunk * 4);
+			} else {
+				u32 *d = (u32 *)dst;
+				const u8 *s = src + pos * stride_bytes;
+
+				for (i = 0; i < chunk; i++, s += stride_bytes)
+					d[i] = *(const u32 *)s;
+			}
+
+			chip->buffer_ptr += chunk;
+			if (chip->buffer_ptr >= runtime->buffer_size)
+				chip->buffer_ptr = 0;
+			pos += chunk;
+			rem -= chunk;
+		}
 	}
 
 	chip->period_pos += samples;

@@ -2369,7 +2369,7 @@ int sc0710_dma_channel_start_prep(struct sc0710_dma_channel *ch)
 	 * Without this, the engine may be wedged from a previous load.
 	 */
 	sc_write(ch->dev, 1, ch->reg_dma_control_w1s, 0x01000000); /* Assert reset (bit 24) */
-	mdelay(1);
+	usleep_range(1000, 1500);
 	sc_write(ch->dev, 1, ch->reg_dma_control_w1c, 0x01000001); /* Clear reset + run */
 
 	/* Re-apply IE bits after reset cleared the control register */
