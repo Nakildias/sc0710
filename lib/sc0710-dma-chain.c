@@ -33,6 +33,12 @@
 
 #include "sc0710.h"
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+#include <linux/unaligned.h>
+#else
+#include <asm/unaligned.h>
+#endif
+
 #define dprintk(level, fmt, arg...)\
         do { if (sc0710_debug_mode >= level)\
                 printk(KERN_DEBUG "%s: " fmt, dev->name, ## arg);\
@@ -105,20 +111,131 @@ int sc0710_dma_chain_dq_p010(struct sc0710_dma_descriptor_chain *chain,
 	u8 *dst, u32 width, u32 height)
 {
 	u32 line = width * 2;
+	u32 pair_y = 2 * line;
+	u32 triplet = 3 * line;
 	u8 *y = dst;
 	u8 *uv = dst + (size_t)line * height;
 	u32 idx = 0, off = 0;
 	u32 g;
 
 	for (g = 0; g < height / 2; g++) {
-		if (!sc0710_dma_chain_read(chain, &idx, &off, y, 2 * line) ||
+		if (idx < chain->numAllocations) {
+			struct sc0710_dma_descriptor_chain_allocation *dca =
+				&chain->allocations[idx];
+
+			if (dca->buf_size - off >= triplet) {
+				const u8 *src = (const u8 *)dca->buf_cpu + off;
+
+				memcpy(y, src, pair_y);
+				memcpy(uv, src + pair_y, line);
+				off += triplet;
+				if (off == dca->buf_size) {
+					idx++;
+					off = 0;
+				}
+				goto next;
+			}
+		}
+		if (!sc0710_dma_chain_read(chain, &idx, &off, y, pair_y) ||
 		    !sc0710_dma_chain_read(chain, &idx, &off, uv, line))
+			return -EOVERFLOW;
+next:
+		y += pair_y;
+		uv += line;
+		if ((g & 31) == 31)
+			cond_resched();
+	}
+	if (height & 1) {
+		if (!sc0710_dma_chain_read(chain, &idx, &off, y, line))
+			return -EOVERFLOW;
+	}
+	return (int)((size_t)line * (height + height / 2));
+}
+
+/* Unpack 5 packed 10-bit bytes (LSB-first) into 4 MSB-aligned 16-bit LE P010
+ * samples (packed 10-bit wire format, BAR0 0x0520). */
+static inline void sc0710_unpack_p010_quad(u8 *dst, const u8 *s)
+{
+	put_unaligned_le16((get_unaligned_le16(s + 0) << 6) & 0xFFC0, dst + 0);
+	put_unaligned_le16((get_unaligned_le16(s + 1) << 4) & 0xFFC0, dst + 2);
+	put_unaligned_le16((get_unaligned_le16(s + 2) << 2) & 0xFFC0, dst + 4);
+	put_unaligned_le16( get_unaligned_le16(s + 3)       & 0xFFC0, dst + 6);
+}
+
+/* Unpack one packed 10-bit wire row ((width * 5) >> 2 bytes) directly from the
+ * chain's SG allocations into width 16-bit LE words at dst, continuing at
+ * (*idx, *off). Uses a 5-byte stack buffer only when a 5-byte group straddles
+ * an allocation boundary. */
+static bool sc0710_dma_chain_unpack_p010_row(
+	struct sc0710_dma_descriptor_chain *chain,
+	u32 *idx, u32 *off, u8 *dst, u32 width)
+{
+	u32 groups = width >> 2;
+
+	while (groups) {
+		struct sc0710_dma_descriptor_chain_allocation *dca;
+		u32 avail, batch, k;
+
+		if (*idx >= chain->numAllocations)
+			return false;
+		dca = &chain->allocations[*idx];
+		avail = dca->buf_size - *off;
+		if (avail >= 5) {
+			const u8 *src = (const u8 *)dca->buf_cpu + *off;
+
+			batch = min(groups, avail / 5);
+			for (k = 0; k < batch; k++, src += 5, dst += 8)
+				sc0710_unpack_p010_quad(dst, src);
+			*off += batch * 5;
+			groups -= batch;
+			if (*off == dca->buf_size) {
+				(*idx)++;
+				*off = 0;
+			}
+		} else {
+			u8 grp[5];
+
+			if (!sc0710_dma_chain_read(chain, idx, off, grp, 5))
+				return false;
+			sc0710_unpack_p010_quad(dst, grp);
+			dst += 8;
+			groups--;
+		}
+	}
+	return true;
+}
+
+/* Single-pass unpack of packed 10-bit mode 2 (BAR0 0x0520, (w*5/4)*(h*3/2)
+ * bytes on the wire) straight from SG DMA allocations into planar P010:
+ * Y plane followed by interleaved CbCr plane. dst must hold width * 3 * height
+ * bytes. Returns bytes written, or < 0 on invalid width or short chain. */
+int sc0710_dma_chain_dq_p010_packed(struct sc0710_dma_descriptor_chain *chain,
+	u8 *dst, u32 width, u32 height)
+{
+	u32 line = width * 2;
+	u8 *y = dst;
+	u8 *uv = dst + (size_t)line * height;
+	u32 idx = 0, off = 0;
+	u32 g;
+
+	if (width & 3)
+		return -EINVAL;
+
+	for (g = 0; g < height / 2; g++) {
+		if (!sc0710_dma_chain_unpack_p010_row(chain, &idx, &off, y, width) ||
+		    !sc0710_dma_chain_unpack_p010_row(chain, &idx, &off, y + line, width) ||
+		    !sc0710_dma_chain_unpack_p010_row(chain, &idx, &off, uv, width))
 			return -EOVERFLOW;
 		y += 2 * line;
 		uv += line;
-		cond_resched();
+		if ((g & 31) == 31)
+			cond_resched();
 	}
-	return width * 3 * height;
+	if (height & 1) {
+		if (!sc0710_dma_chain_unpack_p010_row(chain, &idx, &off, y, width))
+			return -EOVERFLOW;
+	}
+	return (int)((size_t)line * (height + height / 2));
 }
 
 void sc0710_dma_chain_dump(struct sc0710_dma_channel *ch, struct sc0710_dma_descriptor_chain *chain, int nr)
