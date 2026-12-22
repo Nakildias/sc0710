@@ -2394,7 +2394,8 @@ int sc0710_dma_channel_stop(struct sc0710_dma_channel *ch)
 	 * subsequent cancel_delayed_work_sync() is final. */
 	mutex_lock(&ch->lock);
 	sc_write(ch->dev, 1, ch->reg_dma_control_w1c, 0x00000001);
-	if (zero_copy && ch->mediatype == CHTYPE_VIDEO)
+	if ((zero_copy || READ_ONCE(ch->dev->disconnected)) &&
+	    ch->mediatype == CHTYPE_VIDEO)
 		sc0710_dma_channel_quiesce(ch);
 	sc0710_things_per_second_reset(&ch->bitsPerSecond);
 	sc0710_things_per_second_reset(&ch->descPerSecond);

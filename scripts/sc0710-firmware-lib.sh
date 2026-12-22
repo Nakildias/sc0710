@@ -2,8 +2,8 @@
 # Copyright (C) 2025-2026 Nakildias <nakildiaspro@gmail.com>
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Shared sc0710 shell helpers: module load/unload (including stopping media
-# consumers so rmmod can succeed), bind-state checks, firmware file paths and
+# Shared sc0710 shell helpers: module load/unload (zero-disruption PCI unbind
+# + refcnt wait + rmmod), bind-state checks, firmware file paths and
 # presence, card identification, and immutable-distro handling. Despite the
 # historical name there is no firmware *logic* here — the driver programs the
 # ECP5 itself at probe.
@@ -200,48 +200,229 @@ sc0710_card_bound() {
     return 1
 }
 
+SC0710_LAST_UNLOAD_NODES=()
+
+# Collect video and ALSA device nodes currently owned by $drv. Must be called
+# BEFORE PCI unbind because sysfs/proc links disappear on disconnect and open
+# file descriptors become "<path> (deleted)".
+sc0710_collect_driver_nodes() {
+    local drv="${1:-$SC0710_DRV_NAME}"
+    local drv_dir="/sys/bus/pci/drivers/${drv}"
+    local v bdf carddir cardname card_link n dev
+
+    for v in /sys/class/video4linux/video*; do
+        [[ -e "$v" ]] || continue
+        if [[ "$(readlink -f "$v/device/driver" 2>/dev/null || true)" == */"$drv" ]]; then
+            printf '/dev/%s\n' "$(basename "$v")"
+        fi
+    done
+
+    for bdf in "$drv_dir"/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*; do
+        [[ -d "$bdf" ]] || continue
+        for carddir in "$bdf"/sound/card*; do
+            [[ -d "$carddir" ]] || continue
+            cardname="$(basename "$carddir")"
+            n="${cardname#card}"
+            [[ "$n" =~ ^[0-9]+$ ]] || continue
+            printf '/dev/snd/controlC%s\n' "$n"
+            for dev in /dev/snd/pcmC"${n}"D*; do
+                [[ -e "$dev" ]] && printf '%s\n' "$dev"
+            done
+        done
+    done
+
+    for carddir in /sys/class/sound/card*; do
+        [[ -e "$carddir" ]] || continue
+        if [[ "$(readlink -f "$carddir/device/driver" 2>/dev/null || true)" == */"$drv" ]]; then
+            cardname="$(basename "$carddir")"
+            n="${cardname#card}"
+            [[ "$n" =~ ^[0-9]+$ ]] || continue
+            printf '/dev/snd/controlC%s\n' "$n"
+            for dev in /dev/snd/pcmC"${n}"D*; do
+                [[ -e "$dev" ]] && printf '%s\n' "$dev"
+            done
+        fi
+    done
+
+    card_link=$(readlink "/proc/asound/${drv}" 2>/dev/null || true)
+    if [[ "$card_link" == card* ]]; then
+        n="${card_link#card}"
+        if [[ "$n" =~ ^[0-9]+$ ]]; then
+            printf '/dev/snd/controlC%s\n' "$n"
+            for dev in /dev/snd/pcmC"${n}"D*; do
+                [[ -e "$dev" ]] && printf '%s\n' "$dev"
+            done
+        fi
+    fi
+}
+
+# Scan /proc/*/fd for processes holding any of the given device paths open
+# (matching both live paths and "<path> (deleted)" after disconnect). When no
+# paths are given (e.g. device was already unbound), match deleted video/ALSA
+# control/pcm nodes so stale holders remain visible.
+# Outputs tab-separated lines: PID<tab>COMM<tab>TARGET
+sc0710_find_device_holders() {
+    local nodes_joined=""
+    if [[ $# -gt 0 ]]; then
+        printf -v nodes_joined '%s\n' "$@"
+    fi
+
+    { find /proc -maxdepth 3 \
+        -regextype posix-extended -regex '/proc/[0-9]+/fd/[0-9]+' \
+        -type l -printf '%h\t%l\n' 2>/dev/null || true; } | \
+    SC0710_HOLDER_NODES="$nodes_joined" awk '
+        BEGIN {
+            n = split(ENVIRON["SC0710_HOLDER_NODES"], arr, "\n")
+            has_nodes = 0
+            for (i = 1; i <= n; i++) {
+                if (arr[i] != "") {
+                    want[arr[i]] = 1
+                    has_nodes = 1
+                }
+            }
+        }
+        {
+            tab = index($0, "\t")
+            if (tab == 0) next
+            dir = substr($0, 1, tab - 1)
+            tgt = substr($0, tab + 1)
+            clean = tgt
+            sub(/ \(deleted\)$/, "", clean)
+            matched = 0
+            if (has_nodes) {
+                if (clean in want) matched = 1
+            } else if (tgt ~ /^\/dev\/(video[0-9]+|snd\/(control|pcm)C[0-9][^ ]*) \(deleted\)$/) {
+                matched = 1
+            }
+            if (!matched) next
+            pid = dir
+            sub(/^\/proc\//, "", pid)
+            sub(/\/fd$/, "", pid)
+            key = pid "\t" tgt
+            if (key in seen) next
+            seen[key] = 1
+            comm = "unknown"
+            cf = "/proc/" pid "/comm"
+            if ((getline line < cf) > 0)
+                comm = line
+            close(cf)
+            print pid "\t" comm "\t" tgt
+        }
+    ' | sort -t$'\t' -k1,1n -k3,3
+}
+
+# Print human-readable holder listing for the given device paths.
+# Returns 0 if at least one holding process was found, 1 otherwise.
+sc0710_print_device_holders() {
+    local found=0 pid comm tgt cur_pid="" cur_comm="" cur_tgts=""
+
+    while IFS=$'\t' read -r pid comm tgt; do
+        [[ -n "$pid" ]] || continue
+        found=1
+        if [[ "$pid" == "$cur_pid" ]]; then
+            cur_tgts+=", ${tgt}"
+        else
+            if [[ -n "$cur_pid" ]]; then
+                sc0710_fw_log "  PID ${cur_pid} (${cur_comm}): ${cur_tgts}"
+            fi
+            cur_pid="$pid"
+            cur_comm="$comm"
+            cur_tgts="$tgt"
+        fi
+    done < <(sc0710_find_device_holders "$@")
+
+    if [[ -n "$cur_pid" ]]; then
+        sc0710_fw_log "  PID ${cur_pid} (${cur_comm}): ${cur_tgts}"
+    fi
+    [[ "$found" -eq 1 ]]
+}
+
+# Deprecated: stopping PipeWire sockets can break complex audio routing setups.
+# Kept only as a safe non-destructive stub in case an older script calls it.
 sc0710_stop_media_consumers() {
-    local uid pid
-    local pw_uids=()
-
-    while read -r pid; do
-        uid=$(stat -c %u "/proc/$pid" 2>/dev/null) || continue
-        pw_uids+=("$uid")
-    done < <(pgrep -x pipewire 2>/dev/null || true)
-
-    for uid in $(printf '%s\n' "${pw_uids[@]}" | sort -u); do
-        sudo -u "#$uid" XDG_RUNTIME_DIR="/run/user/$uid" \
-            systemctl --user stop pipewire.socket pipewire.service wireplumber.service 2>/dev/null || true
-    done
-
-    for vdev in /dev/video*; do
-        [[ -e "$vdev" ]] && fuser -k "$vdev" >/dev/null 2>&1 || true
-    done
-    for sdev in /dev/snd/*; do
-        [[ -e "$sdev" ]] && fuser -k "$sdev" >/dev/null 2>&1 || true
-    done
-    sleep 1
+    sc0710_fw_log "NOTE: sc0710_stop_media_consumers is deprecated; use sc0710_unload_driver_clean instead (no PipeWire disruption)."
+    return 1
 }
 
 sc0710_driver_loaded() {
     lsmod | grep -q "^${SC0710_DRV_NAME}[[:space:]]"
 }
 
-sc0710_unload_driver() {
+# Zero-disruption driver unload:
+#   1. Snapshot bound video/ALSA nodes so holder diagnostics catch "(deleted)" fds.
+#   2. Unbind every PCI device bound to /sys/bus/pci/drivers/${drv}.
+#   3. Poll /sys/module/${drv}/refcnt every 50ms (up to 3s) until it reaches 0.
+#   4. Run rmmod ${drv}; on timeout/failure print exact /proc/*/fd holders and return 1.
+# Leaves PipeWire, WirePlumber, active audio routing, and other cards untouched.
+sc0710_unload_driver_clean() {
+    local drv="${SC0710_DRV_NAME:-sc0710}"
+    local drv_dir="/sys/bus/pci/drivers/${drv}"
+    local unbind_file="${drv_dir}/unbind"
+    local refcnt_file="/sys/module/${drv}/refcnt"
+    local -a bdfs=() nodes=()
+    local bdf refcnt="" i unbind_err=0
+
+    SC0710_LAST_UNLOAD_NODES=()
     sc0710_driver_loaded || return 0
 
-    if rmmod "$SC0710_DRV_NAME" 2>/dev/null; then
-        return 0
+    mapfile -t nodes < <(sc0710_collect_driver_nodes "$drv" | sort -u)
+    SC0710_LAST_UNLOAD_NODES=("${nodes[@]}")
+
+    if [[ -d "$drv_dir" ]]; then
+        if [[ -w "$unbind_file" ]]; then
+            for bdf in "$drv_dir"/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*; do
+                [[ -e "$bdf" ]] || continue
+                bdfs+=("$(basename "$bdf")")
+            done
+            for bdf in "${bdfs[@]}"; do
+                sc0710_fw_log "Unbinding ${drv} PCI device ${bdf}..."
+                if ! printf '%s\n' "$bdf" > "$unbind_file" 2>/dev/null; then
+                    sc0710_fw_log "WARNING: Failed to unbind ${bdf} from ${drv}"
+                    unbind_err=1
+                fi
+            done
+        else
+            sc0710_fw_log "WARNING: ${unbind_file} is not writable (root required?)"
+        fi
     fi
 
-    sc0710_stop_media_consumers
-    rmmod "$SC0710_DRV_NAME" 2>/dev/null && return 0
+    for ((i = 0; i <= 60; i++)); do
+        sc0710_driver_loaded || return 0
+        if [[ -r "$refcnt_file" ]]; then
+            refcnt=$(tr -d '[:space:]' < "$refcnt_file" 2>/dev/null || echo "")
+            [[ "$refcnt" == "0" ]] && break
+        fi
+        (( i < 60 )) && sleep 0.05
+    done
 
-    sleep 2
-    rmmod "$SC0710_DRV_NAME" 2>/dev/null && return 0
+    if [[ -r "$refcnt_file" ]]; then
+        refcnt=$(tr -d '[:space:]' < "$refcnt_file" 2>/dev/null || echo "")
+    else
+        refcnt=""
+    fi
 
-    sc0710_fw_log "WARNING: Could not unload ${SC0710_DRV_NAME} module"
+    if [[ -z "$refcnt" || "$refcnt" == "0" ]]; then
+        if rmmod "$drv" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.05
+        if rmmod "$drv" 2>/dev/null; then
+            return 0
+        fi
+    fi
+
+    sc0710_driver_loaded || return 0
+
+    sc0710_fw_log "ERROR: ${drv} could not be unloaded cleanly (refcnt=${refcnt:-unknown}, unbind_err=${unbind_err})."
+    sc0710_fw_log "Processes still holding ${drv} device node(s):"
+    if ! sc0710_print_device_holders "${nodes[@]}"; then
+        sc0710_fw_log "  (no open /dev/video* or /dev/snd/* fd matched; check lsmod / kernel refs)"
+    fi
     return 1
+}
+
+sc0710_unload_driver() {
+    sc0710_unload_driver_clean
 }
 
 # Remove stale /lib/modules/*/extra/sc0710 trees left by DKMS, kmod, or old installs.

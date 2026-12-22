@@ -792,6 +792,26 @@ static bool sc0710_dma_watchdog_check_locked(struct sc0710_dev *dev)
 	return false;
 }
 
+static bool sc0710_kthread_initial_delay(unsigned int ms)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(ms);
+
+	while (time_before(jiffies, deadline) && !kthread_should_stop()) {
+		long rem = (long)(deadline - jiffies);
+
+		if (rem <= 0)
+			break;
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (kthread_should_stop()) {
+			__set_current_state(TASK_RUNNING);
+			return false;
+		}
+		schedule_timeout(rem);
+		try_to_freeze();
+	}
+	return !kthread_should_stop();
+}
+
 static int sc0710_thread_dma_function(void *data)
 {
 	struct sc0710_dev *dev = data;
@@ -803,9 +823,12 @@ static int sc0710_thread_dma_function(void *data)
 
 	dprintk(1, "%s() Started\n", __func__);
 
-	msleep(2000);
-
 	set_freezable();
+
+	if (!sc0710_kthread_initial_delay(2000)) {
+		dprintk(1, "%s() Stopped\n", __func__);
+		return 0;
+	}
 
 	while (1) {
 		unsigned int ms = thread_dma_poll_interval_ms;
@@ -909,9 +932,12 @@ static int sc0710_thread_hdmi_function(void *data)
 
 	dprintk(1, "%s() Started\n", __func__);
 
-	msleep(2000);
-
 	set_freezable();
+
+	if (!sc0710_kthread_initial_delay(2000)) {
+		dprintk(1, "%s() Stopped\n", __func__);
+		return 0;
+	}
 
 	while (1) {
 		/* Same busy-loop guard as the DMA thread. */
@@ -1044,27 +1070,31 @@ static int sc0710_initdev(struct pci_dev *pci_dev,
 	 * interrupt-driven service wakes the DMA thread per completed chain
 	 * and demotes polling to a watchdog tick. MSI only - a shared INTx
 	 * line with a wake-only handler would mask co-devices. */
-	if (irq_service && dev->board == SC0710_BOARD_ELGATO_CAMLINK_PRO) {
-		/* This board's FPGA loses bytes whenever the engine pauses, and
-		 * with it the raster alignment. The classic free-running poll
-		 * service disturbs the ring the least, so it wins here until
-		 * the small-descriptor conveyor redesign lands. */
-		printk(KERN_INFO "%s: Cam Link Pro: using polling DMA service\n",
-			dev->name);
-		irq_service = 0;
-	}
-	if (irq_service) {
-		if (pci_alloc_irq_vectors(pci_dev, 1, 1, PCI_IRQ_MSI) == 1 &&
-		    pci_request_irq(pci_dev, 0, sc0710_irq, NULL, dev,
-				    "%s", dev->name) == 0) {
-			dev->irq_requested = true;
-			dev->irq_service_active = true;
-			printk(KERN_INFO "%s: interrupt-driven DMA service: MSI, irq %d\n",
-				dev->name, pci_irq_vector(pci_dev, 0));
-		} else {
-			pci_free_irq_vectors(pci_dev);
-			printk(KERN_WARNING "%s: could not request the interrupt line (MSI), falling back to polling\n",
+	{
+		bool use_irq = irq_service;
+
+		if (use_irq && dev->board == SC0710_BOARD_ELGATO_CAMLINK_PRO) {
+			/* This board's FPGA loses bytes whenever the engine pauses, and
+			 * with it the raster alignment. The classic free-running poll
+			 * service disturbs the ring the least, so it wins here until
+			 * the small-descriptor conveyor redesign lands. */
+			printk(KERN_INFO "%s: Cam Link Pro: using polling DMA service\n",
 				dev->name);
+			use_irq = false;
+		}
+		if (use_irq) {
+			if (pci_alloc_irq_vectors(pci_dev, 1, 1, PCI_IRQ_MSI) == 1 &&
+			    pci_request_irq(pci_dev, 0, sc0710_irq, NULL, dev,
+					    "%s", dev->name) == 0) {
+				dev->irq_requested = true;
+				dev->irq_service_active = true;
+				printk(KERN_INFO "%s: interrupt-driven DMA service: MSI, irq %d\n",
+					dev->name, pci_irq_vector(pci_dev, 0));
+			} else {
+				pci_free_irq_vectors(pci_dev);
+				printk(KERN_WARNING "%s: could not request the interrupt line (MSI), falling back to polling\n",
+					dev->name);
+			}
 		}
 	}
 
@@ -1215,6 +1245,13 @@ static void sc0710_finidev(struct pci_dev *pci_dev)
 		device_remove_file(&pci_dev->dev, &dev_attr_color_deep);
 	}
 
+	/* Unlink before stopping threads or releasing kthread_dma_lock: /proc
+	 * readers and sc0710_sync_hdr_deliver_all() walk this list and must
+	 * not restart DMA or touch BAR0 once teardown begins. */
+	mutex_lock(&devlist);
+	list_del(&dev->devlist);
+	mutex_unlock(&devlist);
+
 	if (dev->kthread_dma) {
 		kthread_stop(dev->kthread_dma);
 		dev->kthread_dma = NULL;
@@ -1239,6 +1276,11 @@ static void sc0710_finidev(struct pci_dev *pci_dev)
 	/* Drop any ALSA hold before the hard stop so sync paths see idle. */
 	atomic_set(&dev->audio_users, 0);
 
+	/* Mask XDMA interrupts before stopping engines so no new MSI fires
+	 * while tearing down. */
+	if (dev->irq_requested)
+		sc_write(dev, 1, 0x2018, 0xff);
+
 	/* Stop the DMA engines explicitly rather than relying on
 	 * pci_disable_device clearing bus-master while they still run. */
 	sc0710_dma_channels_stop(dev);
@@ -1253,11 +1295,6 @@ static void sc0710_finidev(struct pci_dev *pci_dev)
 			sc0710_dma_channel_untarget_all(ch);
 	}
 	mutex_unlock(&dev->kthread_dma_lock);
-
-	/* Unlink first: the /proc readers walk this list and read registers. */
-	mutex_lock(&devlist);
-	list_del(&dev->devlist);
-	mutex_unlock(&devlist);
 
 	/* Take the user-facing nodes down before any hardware teardown,
 	 * mirroring the probe's register-last order. */
@@ -1291,6 +1328,15 @@ static void sc0710_finidev(struct pci_dev *pci_dev)
 	}
 
 	sc0710_shutdown(dev);
+
+	/* Free the MSI handler before pci_disable_device() so a late interrupt
+	 * cannot read BAR1 on a disabled device. */
+	if (dev->irq_requested) {
+		dev->irq_requested = false;
+		dev->irq_service_active = false;
+		pci_free_irq(dev->pci, 0, dev);
+		pci_free_irq_vectors(dev->pci);
+	}
 
 	pci_disable_device(pci_dev);
 
