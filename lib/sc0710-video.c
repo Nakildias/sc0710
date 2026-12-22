@@ -106,7 +106,7 @@ static const struct kernel_param_ops sc0710_hw_tonemap_ops = {
 module_param_cb(hw_tonemap, &sc0710_hw_tonemap_ops, &hw_tonemap, 0644);
 MODULE_PARM_DESC(hw_tonemap,
 	"Onboard (MCU) HDR→SDR tonemap, MK.2 and 4K Pro: 0=off (frames stay PQ), "
-	"1=auto(HDR-PQ), 2=force, -1=card default (4K Pro: auto, MK.2: off). "
+	"1=auto(HDR-PQ), 2=force, -1=card default (4K Pro: auto for 8-bit, off for P010; MK.2: off). "
 	"Windows prop 722.");
 
 /*
@@ -241,17 +241,24 @@ const char *sc0710_colorspace_ascii(enum sc0710_colorspace_e val)
 	case CS_YUV_YCRCB_422_420: return "YUV YCrCb 4:2:2 / 4:2:0";
 	case CS_YUV_YCRCB_444:     return "YUV YCrCb 4:4:4";
 	case CS_RGB_444:           return "RGB 4:4:4";
+	case CS_YUV_YCRCB_420:     return "YCbCr 4:2:0";
 	default:                   return "UNDEFINED";
 	}
 }
 
-/* Map detected colorimetry to V4L2 colorspace */
-static enum v4l2_colorspace sc0710_get_v4l2_colorspace(struct sc0710_dev *dev)
+/* Map detected colorimetry to V4L2 colorspace for candidate pixel format pf */
+static enum v4l2_colorspace sc0710_get_v4l2_colorspace(struct sc0710_dev *dev,
+	const struct sc0710_pixfmt *pf)
 {
-	/* Host tonemap produces SDR Rec.709-looking pixels. Passthrough
-	 * (tonemap off) keeps the source colorimetry — typically BT.2020. */
-	if (sc0710_want_hw_tonemap(dev) || sc0710_want_sw_tonemap(dev))
+	/* Tonemap produces SDR Rec.709-looking pixels. Passthrough
+	 * (tonemap off) keeps the source colorimetry — promoting to BT.2020
+	 * when an HDR EOTF is active/forced so we never emit sRGB + PQ. */
+	if (sc0710_want_hw_tonemap_for_fmt(dev, pf) ||
+	    sc0710_want_sw_tonemap_for_fmt(dev, pf))
 		return V4L2_COLORSPACE_REC709;
+
+	if (sc0710_hdmi_is_hdr(dev))
+		return V4L2_COLORSPACE_BT2020;
 
 	switch (dev->colorimetry) {
 	case BT_601:  return V4L2_COLORSPACE_SMPTE170M;
@@ -261,19 +268,28 @@ static enum v4l2_colorspace sc0710_get_v4l2_colorspace(struct sc0710_dev *dev)
 	}
 }
 
-/* Map detected colorimetry to V4L2 transfer function.
+/* Map detected colorimetry to V4L2 transfer function for candidate format pf.
  * Tonemap path: pixels are SDR → advertise default transfer.
- * Passthrough: keep PQ/HLG from effective EOTF (force_eotf or detect).
+ * Passthrough: advertise ST 2084 for PQ; do not mis-tag HLG as PQ.
  */
-static enum v4l2_xfer_func sc0710_get_v4l2_xfer_func(struct sc0710_dev *dev)
+static enum v4l2_xfer_func sc0710_get_v4l2_xfer_func(struct sc0710_dev *dev,
+	const struct sc0710_pixfmt *pf)
 {
-	if (sc0710_want_hw_tonemap(dev) || sc0710_want_sw_tonemap(dev))
+	if (sc0710_want_hw_tonemap_for_fmt(dev, pf) ||
+	    sc0710_want_sw_tonemap_for_fmt(dev, pf))
 		return V4L2_XFER_FUNC_DEFAULT;
 
 	switch (sc0710_effective_eotf(dev)) {
 	case EOTF_HDR_PQ:
-	case EOTF_HDR_HLG:
 		return V4L2_XFER_FUNC_SMPTE2084;
+	case EOTF_HDR_HLG:
+#ifdef V4L2_XFER_FUNC_HLG
+		return V4L2_XFER_FUNC_HLG;
+#else
+		/* Linux UAPI has no HLG transfer enum; avoid mis-tagging HLG
+		 * as SMPTE 2084 PQ (DEFAULT maps to Rec.709 for BT.2020). */
+		return V4L2_XFER_FUNC_DEFAULT;
+#endif
 	case EOTF_SDR:
 	case EOTF_UNKNOWN:
 	default:
@@ -281,11 +297,16 @@ static enum v4l2_xfer_func sc0710_get_v4l2_xfer_func(struct sc0710_dev *dev)
 	}
 }
 
-/* Map detected colorimetry to V4L2 Y'CbCr encoding */
-static enum v4l2_ycbcr_encoding sc0710_get_v4l2_ycbcr_enc(struct sc0710_dev *dev)
+/* Map detected colorimetry to V4L2 Y'CbCr encoding for candidate format pf */
+static enum v4l2_ycbcr_encoding sc0710_get_v4l2_ycbcr_enc(struct sc0710_dev *dev,
+	const struct sc0710_pixfmt *pf)
 {
-	if (sc0710_want_hw_tonemap(dev) || sc0710_want_sw_tonemap(dev))
+	if (sc0710_want_hw_tonemap_for_fmt(dev, pf) ||
+	    sc0710_want_sw_tonemap_for_fmt(dev, pf))
 		return V4L2_YCBCR_ENC_709;
+
+	if (sc0710_hdmi_is_hdr(dev))
+		return V4L2_YCBCR_ENC_BT2020;
 
 	switch (dev->colorimetry) {
 	case BT_2020: return V4L2_YCBCR_ENC_BT2020;
@@ -299,7 +320,8 @@ static enum v4l2_ycbcr_encoding sc0710_get_v4l2_ycbcr_enc(struct sc0710_dev *dev
  * Limited range (16-235) vs Full range (0-255) can cause washed-out appearance
  * if mismatched between source and sink.
  */
-static enum v4l2_quantization sc0710_get_v4l2_quantization(struct sc0710_dev *dev)
+static enum v4l2_quantization sc0710_get_v4l2_quantization(struct sc0710_dev *dev,
+	const struct sc0710_pixfmt *pf)
 {
 	/* Allow manual override via module parameter */
 	switch (force_quantization) {
@@ -307,11 +329,12 @@ static enum v4l2_quantization sc0710_get_v4l2_quantization(struct sc0710_dev *de
 	case 2: return V4L2_QUANTIZATION_FULL_RANGE; /* Force full (0-255) */
 	}
 
-	if (sc0710_want_hw_tonemap(dev) || sc0710_want_sw_tonemap(dev))
+	if (sc0710_want_hw_tonemap_for_fmt(dev, pf) ||
+	    sc0710_want_sw_tonemap_for_fmt(dev, pf))
 		return V4L2_QUANTIZATION_LIM_RANGE;
 
-	/* Auto: BT.2020 typically uses limited range, sRGB uses full */
-	if (dev->colorimetry == BT_2020)
+	/* Auto: BT.2020 / HDR typically uses limited range, sRGB uses full */
+	if (dev->colorimetry == BT_2020 || sc0710_hdmi_is_hdr(dev))
 		return V4L2_QUANTIZATION_LIM_RANGE;
 	return V4L2_QUANTIZATION_DEFAULT;
 }
@@ -375,10 +398,10 @@ static void sc0710_fill_colorimetry(struct sc0710_dev *dev,
 {
 	if (pf->rgb) {
 		if (sc0710_hdmi_is_hdr(dev) &&
-		    !sc0710_want_hw_tonemap(dev) &&
-		    !sc0710_want_sw_tonemap(dev)) {
+		    !sc0710_want_hw_tonemap_for_fmt(dev, pf) &&
+		    !sc0710_want_sw_tonemap_for_fmt(dev, pf)) {
 			pix->colorspace = V4L2_COLORSPACE_BT2020;
-			pix->xfer_func = V4L2_XFER_FUNC_SMPTE2084;
+			pix->xfer_func = sc0710_get_v4l2_xfer_func(dev, pf);
 			pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
 			pix->quantization = force_quantization == 2 ?
 				V4L2_QUANTIZATION_FULL_RANGE :
@@ -393,10 +416,10 @@ static void sc0710_fill_colorimetry(struct sc0710_dev *dev,
 			V4L2_QUANTIZATION_FULL_RANGE;
 		return;
 	}
-	pix->colorspace = sc0710_get_v4l2_colorspace(dev);
-	pix->xfer_func = sc0710_get_v4l2_xfer_func(dev);
-	pix->ycbcr_enc = sc0710_get_v4l2_ycbcr_enc(dev);
-	pix->quantization = sc0710_get_v4l2_quantization(dev);
+	pix->colorspace = sc0710_get_v4l2_colorspace(dev, pf);
+	pix->xfer_func = sc0710_get_v4l2_xfer_func(dev, pf);
+	pix->ycbcr_enc = sc0710_get_v4l2_ycbcr_enc(dev, pf);
+	pix->quantization = sc0710_get_v4l2_quantization(dev, pf);
 }
 
 /* Black P010 placeholder: w*h luma words at 64, the rest (CbCr) at 512,
@@ -1478,7 +1501,17 @@ static int vidioc_s_fmt_vid_cap(struct file *file, void *priv, struct v4l2_forma
 	if (dev->board == SC0710_BOARD_ELGATO_CAMLINK_PRO)
 		return 0;
 
-	dev->pixfmt = sc0710_pixfmt_find(dev, f->fmt.pix.pixelformat);
+	{
+		const struct sc0710_pixfmt *old_pf = READ_ONCE(dev->pixfmt);
+		const struct sc0710_pixfmt *new_pf =
+			sc0710_pixfmt_find(dev, f->fmt.pix.pixelformat);
+
+		if (!new_pf)
+			return -EINVAL;
+		WRITE_ONCE(dev->pixfmt, new_pf);
+		if (new_pf != old_pf && !READ_ONCE(dev->disconnected))
+			sc0710_i2c_apply_hdr_pipe(dev);
+	}
 	return 0;
 }
 
@@ -1781,6 +1814,9 @@ static int sc0710_start_streaming(struct vb2_queue *q, unsigned int count)
 	int ret;
 
 	dprintk(1, "%s(ch#%d)\n", __func__, ch->nr);
+
+	if (READ_ONCE(dev->disconnected))
+		return -ENODEV;
 
 	/* Ensure status images are generated (safe process context here) */
 	if (use_status_images)
@@ -2241,7 +2277,7 @@ static int vidioc_g_edid(struct file *file, void *_fh, struct v4l2_edid *edid)
 	struct sc0710_dma_channel *ch = sc0710_video_channel_from_file(file);
 	struct sc0710_dev *dev = ch->dev;
 	u8 buf[512];
-	u32 total_blocks;
+	u32 total_blocks, read_blocks = 1;
 	int ret;
 
 	if (edid->pad)
@@ -2261,6 +2297,19 @@ static int vidioc_g_edid(struct file *file, void *_fh, struct v4l2_edid *edid)
 	else
 		total_blocks = 0;
 
+	/* Check Block 1 for a CTA HF-EEODB extension count override on 4K Pro. */
+	if (total_blocks == 2 && dev->board == SC0710_BOARD_ELGATEO_4KP) {
+		size_t hf_ext;
+
+		ret = sc0710_i2c_get_edid(dev, buf + 128, 128, 128);
+		if (ret < 0)
+			return ret;
+		read_blocks = 2;
+		hf_ext = sc0710_edid_hf_eeodb_blocks(buf + 128);
+		if (hf_ext >= 2)
+			total_blocks = min_t(u32, (u32)hf_ext + 1, 4);
+	}
+
 	if (edid->start_block == 0 && edid->blocks == 0) {
 		edid->blocks = total_blocks;
 		return 0;
@@ -2272,9 +2321,11 @@ static int vidioc_g_edid(struct file *file, void *_fh, struct v4l2_edid *edid)
 	if (edid->blocks > total_blocks - edid->start_block)
 		edid->blocks = total_blocks - edid->start_block;
 
-	if (edid->start_block + edid->blocks > 1) {
-		ret = sc0710_i2c_get_edid(dev, buf + 128, 128,
-			(edid->start_block + edid->blocks - 1) * 128);
+	if (edid->start_block + edid->blocks > read_blocks) {
+		u32 need = edid->start_block + edid->blocks - read_blocks;
+
+		ret = sc0710_i2c_get_edid(dev, buf + read_blocks * 128,
+			read_blocks * 128, need * 128);
 		if (ret < 0)
 			return ret;
 	}

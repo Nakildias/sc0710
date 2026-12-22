@@ -559,9 +559,10 @@ enum sc0710_colorimetry_e
 enum sc0710_colorspace_e
 {
 	CS_UNDEFINED = 0,
-	CS_YUV_YCRCB_422_420, 
+	CS_YUV_YCRCB_422_420,
 	CS_YUV_YCRCB_444,
 	CS_RGB_444,
+	CS_YUV_YCRCB_420,
 };
 
 struct sc0710_format
@@ -726,10 +727,12 @@ struct sc0710_dev {
 	 * active_10bit is what the MCU was last programmed with. */
 	u32                        color_deep;   /* 0/1/2 preference */
 	u32                        active_10bit; /* 0 or 1, applied */
-	/* Last notified HDR pipe state (BGR24 deliver + host/hw tonemap). */
+	/* Last notified HDR pipe state (BGR24 deliver + host/hw tonemap;
+	 * hdr_pipe_hw_tonemap uses 0xff for unknown until synced with MCU). */
 	u8                         hdr_pipe_bgr24;
 	u8                         hdr_pipe_tonemap;
 	u8                         hdr_pipe_hw_tonemap;
+	bool                       tx_hpd; /* 4K Pro: MCU 0x32:0x01 bit 0 (TX HPD) */
 
 	/* 0xD0 format / 0xC8 line count last given to the FPGA; a change
 	 * needs SC0710_PIPELINE_SETTLE_MS before the stream is started. */
@@ -935,9 +938,14 @@ enum sc0710_eotf_e sc0710_effective_eotf(struct sc0710_dev *dev);
 bool sc0710_hdmi_is_hdr(struct sc0710_dev *dev);
 bool sc0710_want_10bit(struct sc0710_dev *dev);
 bool sc0710_has_hw_tonemap(struct sc0710_dev *dev);
+bool sc0710_want_hw_tonemap_for_fmt(struct sc0710_dev *dev,
+	const struct sc0710_pixfmt *pf);
 bool sc0710_want_hw_tonemap(struct sc0710_dev *dev);
+bool sc0710_want_sw_tonemap_for_fmt(struct sc0710_dev *dev,
+	const struct sc0710_pixfmt *pf);
 bool sc0710_want_sw_tonemap(struct sc0710_dev *dev);
 bool sc0710_prefer_hdr_bgr24(struct sc0710_dev *dev);
+bool sc0710_i2c_apply_hdr_pipe(struct sc0710_dev *dev);
 void sc0710_sync_hdr_deliver(struct sc0710_dev *dev);
 void sc0710_sync_hdr_deliver_ex(struct sc0710_dev *dev, bool defer_dma_resync);
 void sc0710_sync_hdr_deliver_all(void);
@@ -963,6 +971,7 @@ extern int tm_bgr_gain;
 extern int tm_bgr_chroma;
 extern int force_eotf;
 bool sc0710_edid_header_valid(const u8 *p);
+size_t sc0710_edid_hf_eeodb_blocks(const u8 *ext);
 int sc0710_i2c_read_hdmi_status(struct sc0710_dev *dev);
 void sc0710_i2c_mcu_scan(struct sc0710_dev *dev);
 extern unsigned int sc0710_mcu_scan;

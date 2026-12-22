@@ -289,66 +289,99 @@ def sc0710_video_nodes():
     return nodes
 
 
-def stop_pipewire_holders():
-    uids = []
-    try:
-        out = subprocess.check_output(["pgrep", "-x", "pipewire"], text=True)
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return []
-    for pid in out.split():
-        try:
-            uids.append(os.stat(f"/proc/{pid}").st_uid)
-        except OSError:
-            pass
-    uniq = sorted(set(uids))
-    for uid in uniq:
-        target = _uid_to_user(uid) if _HAVE_PKEXEC else f"#{uid}"
-        if target is None:
-            continue
-        subprocess.run(
-            elevate(["bash", "-c",
-                     f"export XDG_RUNTIME_DIR=/run/user/{uid}; "
-                     f"export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus; "
-                     "systemctl --user stop pipewire.socket pipewire-pulse.socket "
-                     "pipewire.service pipewire-pulse.service wireplumber.service "
-                     "2>/dev/null || true"], user=target),
-            capture_output=True, timeout=30)
-    return uniq
+_CLEAN_UNLOAD_SCRIPT = r"""
+DRV=sc0710
+DRV_DIR="/sys/bus/pci/drivers/${DRV}"
+UNBIND_FILE="${DRV_DIR}/unbind"
+REFCNT_FILE="/sys/module/${DRV}/refcnt"
 
+lsmod | grep -q "^${DRV}[[:space:]]" || exit 0
 
-def start_pipewire(uids):
-    for uid in uids:
-        target = _uid_to_user(uid) if _HAVE_PKEXEC else f"#{uid}"
-        if target is None:
-            continue
-        subprocess.run(
-            elevate(["bash", "-c",
-                     f"export XDG_RUNTIME_DIR=/run/user/{uid}; "
-                     f"export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus; "
-                     "systemctl --user start pipewire.socket pipewire-pulse.socket"], user=target),
-            capture_output=True, timeout=30)
+nodes=()
+for v in /sys/class/video4linux/video*; do
+    [[ -e "$v" ]] || continue
+    if [[ "$(readlink -f "$v/device/driver" 2>/dev/null || true)" == */"$DRV" ]]; then
+        nodes+=("/dev/$(basename "$v")")
+    fi
+done
+for bdf in "$DRV_DIR"/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*; do
+    [[ -d "$bdf" ]] || continue
+    for carddir in "$bdf"/sound/card*; do
+        [[ -d "$carddir" ]] || continue
+        n="${carddir##*/card}"
+        [[ "$n" =~ ^[0-9]+$ ]] || continue
+        nodes+=("/dev/snd/controlC${n}")
+        for dev in /dev/snd/pcmC"${n}"D*; do
+            [[ -e "$dev" ]] && nodes+=("$dev")
+        done
+    done
+done
+
+if [[ -d "$DRV_DIR" && -w "$UNBIND_FILE" ]]; then
+    for bdf in "$DRV_DIR"/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*; do
+        [[ -e "$bdf" ]] || continue
+        printf '%s\n' "$(basename "$bdf")" > "$UNBIND_FILE" 2>/dev/null || true
+    done
+fi
+
+for ((i = 0; i <= 60; i++)); do
+    lsmod | grep -q "^${DRV}[[:space:]]" || exit 0
+    if [[ -r "$REFCNT_FILE" ]]; then
+        refcnt=$(tr -d '[:space:]' < "$REFCNT_FILE" 2>/dev/null || echo "")
+        [[ "$refcnt" == "0" ]] && break
+    fi
+    (( i < 60 )) && sleep 0.05
+done
+
+refcnt=""
+[[ -r "$REFCNT_FILE" ]] && refcnt=$(tr -d '[:space:]' < "$REFCNT_FILE" 2>/dev/null || echo "")
+if [[ -z "$refcnt" || "$refcnt" == "0" ]]; then
+    rmmod "$DRV" 2>/dev/null && exit 0
+    sleep 0.05
+    rmmod "$DRV" 2>/dev/null && exit 0
+fi
+
+lsmod | grep -q "^${DRV}[[:space:]]" || exit 0
+echo "Module still in use (refcnt=${refcnt:-unknown}). Holding processes:"
+nodes_joined=""
+if [[ ${#nodes[@]} -gt 0 ]]; then
+    printf -v nodes_joined '%s\n' "${nodes[@]}"
+fi
+{ find /proc -maxdepth 3 -regextype posix-extended -regex '/proc/[0-9]+/fd/[0-9]+' \
+    -type l -printf '%h\t%l\n' 2>/dev/null || true; } | \
+SC0710_HOLDER_NODES="$nodes_joined" awk '
+    BEGIN {
+        n = split(ENVIRON["SC0710_HOLDER_NODES"], arr, "\n")
+        has_nodes = 0
+        for (i = 1; i <= n; i++) {
+            if (arr[i] != "") { want[arr[i]] = 1; has_nodes = 1 }
+        }
+    }
+    {
+        tab = index($0, "\t"); if (tab == 0) next
+        dir = substr($0, 1, tab - 1); tgt = substr($0, tab + 1)
+        clean = tgt; sub(/ \(deleted\)$/, "", clean)
+        matched = has_nodes ? (clean in want) : (tgt ~ /^\/dev\/(video[0-9]+|snd\/(control|pcm)C[0-9][^ ]*) \(deleted\)$/)
+        if (!matched) next
+        pid = dir; sub(/^\/proc\//, "", pid); sub(/\/fd$/, "", pid)
+        key = pid "\t" tgt; if (key in seen) next; seen[key] = 1
+        comm = "unknown"; cf = "/proc/" pid "/comm"
+        if ((getline line < cf) > 0) comm = line; close(cf)
+        print "  PID " pid " (" comm "): " tgt
+    }
+' | sort -u
+exit 1
+"""
 
 
 def module_unload():
+    """Zero-disruption PCI-unbind unload (no PipeWire/WirePlumber restart)."""
     if not module_loaded():
         return True, "Already unloaded"
-    ok, err = sudo_run(["rmmod", "sc0710"], timeout=30)
-    if ok:
+    ok, out = sudo_run(["bash", "-c", _CLEAN_UNLOAD_SCRIPT], timeout=30)
+    if ok or not module_loaded():
         return True, "Driver unloaded"
-    uids = stop_pipewire_holders()
-    nodes = sc0710_video_nodes()
-    if nodes:
-        subprocess.run(elevate(["fuser", "-k", *nodes]),
-                       capture_output=True, timeout=15)
-    time.sleep(1)
-    ok, err = sudo_run(["rmmod", "sc0710"], timeout=30)
-    if not ok:
-        time.sleep(2)
-        ok, err = sudo_run(["rmmod", "sc0710"], timeout=30)
-    start_pipewire(uids)
-    if ok:
-        return True, "Driver unloaded"
-    return False, err or "Module still in use — close capture apps and retry"
+    return False, out or "Module still in use — close capture apps and retry"
 
 
 # linux-cachyos-eac only loads modules signed by CachyOS (Easy Anti-Cheat Linux
@@ -394,32 +427,62 @@ ONBOARD_TONEMAP_CARDS = (0x000e, 0x0012)  # 4K60 Pro MK.2, 4K Pro
 HW_TONEMAP_DEFAULT_ON = (0x0012,)  # 4K Pro
 
 
-def has_onboard_tonemap():
-    return any(c["subsys"] in ONBOARD_TONEMAP_CARDS for c in detect_cards())
+def has_onboard_tonemap(card=None, cards=None):
+    if card is not None:
+        return card["subsys"] in ONBOARD_TONEMAP_CARDS
+    target = detect_cards() if cards is None else cards
+    return bool(target) and all(
+        c["subsys"] in ONBOARD_TONEMAP_CARDS for c in target)
 
 
-def effective_hw_tonemap(hw):
+def _cards_mixed_hw_default(cards):
+    if len(cards) <= 1:
+        return False
+    flags = {c["subsys"] in HW_TONEMAP_DEFAULT_ON for c in cards}
+    return len(flags) > 1
+
+
+def effective_hw_tonemap(hw, card=None, deliver=None, cards=None):
     """Resolve hw_tonemap=-1 (card default) the way the driver does:
-    auto (1) on the 4K Pro, off (0) on every other card."""
+    4K Pro smart default (off for P010, auto/on for 8-bit), off on other cards.
+    Returns None when multiple cards have mixed defaults and no single card is given."""
     if hw >= 0:
         return hw
-    if any(c["subsys"] in HW_TONEMAP_DEFAULT_ON for c in detect_cards()):
+    target = [card] if card is not None else (
+        detect_cards() if cards is None else cards)
+    if not target:
+        return 0
+    if _cards_mixed_hw_default(target):
+        return None
+    if all(c["subsys"] in HW_TONEMAP_DEFAULT_ON for c in target):
+        if deliver and deliver.upper().startswith("P010"):
+            return 0
         return 1
     return 0
 
 
-def current_hdr_mode():
+def current_hdr_mode(card=None, deliver=None, cards=None):
     """Return (mode_key, prefer_sw) for the HDR dropdown + checkbox.
 
     Auto (prefer HW) and Hardware tonemap both write hw=1/sw=0.
     Auto (prefer SW) and Software tonemap both write hw=0/sw=1.
     Use the remembered GUI choice when it still matches those params.
-    hw_tonemap=-1 (card default) is resolved to what the driver does with it.
+    hw_tonemap=-1 (card default) is resolved per card (or returns (None, False)
+    when multiple cards with different defaults are present).
     """
-    hw = effective_hw_tonemap(param_int("hw_tonemap"))
+    hw_raw = param_int("hw_tonemap")
+    hw = effective_hw_tonemap(hw_raw, card=card, deliver=deliver, cards=cards)
+    if hw is None:
+        return None, False
     sw = param_int("sw_tonemap")
     bgr = param_int("hdr_bgr24")
     remembered, rem_prefer = load_hdr_ui_choice()
+
+    if hw_raw == -1 and hw == 0 and sw == 0 and bgr == 0:
+        target = [card] if card is not None else (
+            detect_cards() if cards is None else cards)
+        if target and all(c["subsys"] in HW_TONEMAP_DEFAULT_ON for c in target):
+            return "auto", False
 
     if bgr == 1 and sw == 0 and hw == 0:
         return "pass", False
@@ -441,16 +504,16 @@ def current_hdr_mode():
     if sw in (1, 2) and hw == 0:
         return "sw", False
     # The onboard map wins over the host one in the driver, whatever
-    # sw_tonemap / hdr_bgr24 say (the 4K Pro's defaults land here).
-    if hw in (1, 2) and has_onboard_tonemap():
+    # sw_tonemap / hdr_bgr24 say (the 4K Pro's 8-bit defaults land here).
+    if hw in (1, 2) and has_onboard_tonemap(card=card, cards=cards):
         if remembered == "auto" and not rem_prefer:
             return "auto", False
         return "hw", False
     return None, False
 
 
-def current_hdr_mode_key():
-    key, _ = current_hdr_mode()
+def current_hdr_mode_key(card=None, deliver=None, cards=None):
+    key, _ = current_hdr_mode(card=card, deliver=deliver, cards=cards)
     return key
 
 
@@ -900,8 +963,8 @@ def _run_gui(qt):
             self.hdr_prefer_sw_cb = W.QCheckBox("Prefer software tonemap")
             self.hdr_prefer_sw_cb.setToolTip(
                 "When Auto is selected: use host CPU tonemap instead of the "
-                "card's onboard tonemap (MK.2 / 4K Pro MCU; hardware "
-                "tonemap is the default)")
+                "card's onboard tonemap (4K Pro card default -1 is smart: "
+                "off for P010, on for 8-bit HDR-PQ)")
             self.hdr_prefer_sw_cb.toggled.connect(self._hdr_prefer_sw_changed)
             se.addRow("", self.hdr_prefer_sw_cb)
             rl.addWidget(sett)
@@ -1027,11 +1090,22 @@ def _run_gui(qt):
             idx = self.timing_box.findData(pt)
             if idx >= 0:
                 self.timing_box.setCurrentIndex(idx)
-            hk, prefer_sw = current_hdr_mode()
+            active_card = cards[0] if len(cards) == 1 else None
+            hk, prefer_sw = current_hdr_mode(
+                card=active_card, deliver=state.get("deliver"), cards=cards)
             if hk:
                 idx = self.hdr_box.findData(hk)
                 if idx >= 0:
                     self.hdr_box.setCurrentIndex(idx)
+                self.hdr_box.setToolTip(
+                    "Auto: tonemap when HDMI is HDR-PQ (4K Pro -1: off for P010), "
+                    "plain SDR when it is not")
+            elif loaded and param_int("hw_tonemap") == -1 and _cards_mixed_hw_default(cards):
+                self.hdr_box.setCurrentIndex(-1)
+                self.hdr_box.setToolTip(
+                    "Mixed cards detected with hw_tonemap=-1 (card default): "
+                    "4K Pro defaults to smart auto, other cards default to off. "
+                    "Use HDR / tonemap… to inspect or set explicitly.")
             self.hdr_prefer_sw_cb.setChecked(prefer_sw)
             self._hdr_mode_ui()
             self._suppress = False

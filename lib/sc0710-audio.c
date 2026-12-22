@@ -352,8 +352,14 @@ static int snd_sc0710_capture_open(struct snd_pcm_substream *substream)
 		printk(KERN_ERR "%s() No channel\n", __func__);
 		return -ENODEV;
 	}
+	if (READ_ONCE(dev->disconnected))
+		return -ENODEV;
 
 	mutex_lock(&ch->lock);
+	if (READ_ONCE(dev->disconnected)) {
+		mutex_unlock(&ch->lock);
+		return -ENODEV;
+	}
 	chip->substream = substream;
 	mutex_unlock(&ch->lock);
 
@@ -473,6 +479,8 @@ static int snd_sc0710_capture_trigger(struct snd_pcm_substream *substream, int c
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
+		if (READ_ONCE(dev->disconnected))
+			return -ENODEV;
 		/* Baseline for the gap watchdog: with no signal at START the
 		 * first silence fill lands one gap threshold later. Trigger
 		 * runs under snd_pcm_stream_lock (atomic); mod_delayed_work
@@ -570,12 +578,15 @@ void sc0710_audio_unregister(struct sc0710_dev *dev)
 		channel->audio_dev[input] = NULL;
 		dprintk(0, "Unregistered ALSA audio input %d device %p\n",
 			input + 1, chip);
+		/* Disconnect before cancelling work so a racing TRIGGER_START
+		 * cannot re-arm silence_work/dma_work on a dying card. */
+		snd_card_disconnect(chip->card);
 		sc0710_audio_stop_silence(chip);
 		/* Release any ALSA DMA hold and sync-cancel dma_work before the
 		 * card goes away: the work dereferences chip->dev. */
 		sc0710_audio_release_dma(chip);
-		/* Disconnect immediately and defer the final free to the last
-		 * close, since PipeWire may hold a PCM or control handle. */
+		/* Defer the final free to the last close, since PipeWire may
+		 * hold a PCM or control handle. */
 		snd_card_free_when_closed(chip->card);
 	}
 }
