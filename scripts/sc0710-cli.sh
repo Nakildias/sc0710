@@ -518,8 +518,10 @@ sc0710_cli_unload_clean() {
 
     SC0710_LAST_UNLOAD_NODES=()
     if fw_lib=$(sc0710_firmware_lib_path 2>/dev/null); then
+        # Not "VAR=x source": bash drops such a variable again afterwards.
+        SC0710_DRV_NAME="$DRV_NAME"
         # shellcheck source=/dev/null
-        SC0710_DRV_NAME="$DRV_NAME" source "$fw_lib"
+        source "$fw_lib"
         if declare -F sc0710_unload_driver_clean >/dev/null 2>&1; then
             sc0710_unload_driver_clean
             return $?
@@ -598,6 +600,11 @@ sc0710_cli_unload_clean() {
     echo "Processes still holding ${DRV_NAME} device node(s):"
     sc0710_cli_print_holders "${nodes[@]}" || \
         echo "  (no open /dev/video* or /dev/snd/* fd matched; check lsmod / kernel refs)"
+    # A refused unload must leave a working card, not a loaded, unbound driver.
+    for bdf in "${bdfs[@]}"; do
+        printf '%s\n' "$bdf" 2>/dev/null > "${drv_dir}/bind" || \
+            echo "WARNING: Could not rebind ${bdf}; close the apps above and run: sc0710-cli --restart"
+    done
     return 1
 }
 
@@ -608,8 +615,10 @@ sc0710_cli_find_holders() {
         return $?
     fi
     if fw_lib=$(sc0710_firmware_lib_path 2>/dev/null); then
+        # Not "VAR=x source": bash drops such a variable again afterwards.
+        SC0710_DRV_NAME="$DRV_NAME"
         # shellcheck source=/dev/null
-        SC0710_DRV_NAME="$DRV_NAME" source "$fw_lib"
+        source "$fw_lib"
         if declare -F sc0710_find_device_holders >/dev/null 2>&1; then
             sc0710_find_device_holders "$@"
             return $?
@@ -1895,15 +1904,17 @@ case "$1" in
         # pipewire-pulse.service and never rmmod -f. Only offer an interactive
         # WirePlumber-only restart if WirePlumber is still holding a node.
         WP_UIDS=()
-        while IFS=$'\t' read -r pid comm _tgt; do
-            if [[ "$comm" == "wireplumber" && -n "$pid" ]]; then
+        # The failed unload rebound the card, so WirePlumber normally has the new
+        # nodes open again: only a "(deleted)" one is what blocked the unload.
+        while IFS=$'\t' read -r pid comm tgt; do
+            if [[ "$comm" == "wireplumber" && -n "$pid" && "$tgt" == *" (deleted)" ]]; then
                 uid=$(stat -c %u "/proc/$pid" 2>/dev/null) || continue
                 WP_UIDS+=("$uid")
             fi
         done < <(sc0710_cli_find_holders "${SC0710_LAST_UNLOAD_NODES[@]}")
 
         if [[ -t 0 && ${#WP_UIDS[@]} -gt 0 ]]; then
-            read -r -p "Restart WirePlumber only (leaves PipeWire session running) and retry rmmod? [y/N] " WP_RESP
+            read -r -p "Restart WirePlumber only (leaves PipeWire session running) and retry? [y/N] " WP_RESP
             if [[ "$WP_RESP" =~ ^[yY]$ ]]; then
                 mapfile -t WP_UIDS < <(printf '%s\n' "${WP_UIDS[@]}" | sort -u)
                 for uid in "${WP_UIDS[@]}"; do
@@ -1911,19 +1922,8 @@ case "$1" in
                         DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
                         systemctl --user stop wireplumber.service 2>/dev/null || true
                 done
-                UNLOAD_RC=1
-                for ((i = 0; i <= 60; i++)); do
-                    if ! lsmod | grep -q "^${DRV_NAME}[[:space:]]"; then
-                        UNLOAD_RC=0
-                        break
-                    fi
-                    refcnt=$(tr -d '[:space:]' < "/sys/module/${DRV_NAME}/refcnt" 2>/dev/null || echo "")
-                    [[ "$refcnt" == "0" ]] && break
-                    (( i < 60 )) && sleep 0.05
-                done
-                if [[ "$UNLOAD_RC" -ne 0 ]] && rmmod "$DRV_NAME" 2>/dev/null; then
-                    UNLOAD_RC=0
-                fi
+                UNLOAD_RC=0
+                sc0710_cli_unload_clean || UNLOAD_RC=1
                 for uid in "${WP_UIDS[@]}"; do
                     sudo -u "#$uid" XDG_RUNTIME_DIR="/run/user/$uid" \
                         DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
@@ -1933,8 +1933,7 @@ case "$1" in
                     echo -e "${GREEN}[OK]${NC} Driver unloaded successfully (WirePlumber restarted)."
                     exit 0
                 fi
-                echo -e "${RED}[ERROR]${NC} Module is still in use after WirePlumber restart:"
-                sc0710_cli_print_holders "${SC0710_LAST_UNLOAD_NODES[@]}" || true
+                echo -e "${RED}[ERROR]${NC} Module is still in use; close the processes listed above and retry."
                 exit 1
             fi
         fi

@@ -298,6 +298,7 @@ REFCNT_FILE="/sys/module/${DRV}/refcnt"
 lsmod | grep -q "^${DRV}[[:space:]]" || exit 0
 
 nodes=()
+bdfs=()
 for v in /sys/class/video4linux/video*; do
     [[ -e "$v" ]] || continue
     if [[ "$(readlink -f "$v/device/driver" 2>/dev/null || true)" == */"$DRV" ]]; then
@@ -320,7 +321,10 @@ done
 if [[ -d "$DRV_DIR" && -w "$UNBIND_FILE" ]]; then
     for bdf in "$DRV_DIR"/[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]:*; do
         [[ -e "$bdf" ]] || continue
-        printf '%s\n' "$(basename "$bdf")" > "$UNBIND_FILE" 2>/dev/null || true
+        bdfs+=("$(basename "$bdf")")
+    done
+    for bdf in "${bdfs[@]}"; do
+        printf '%s\n' "$bdf" > "$UNBIND_FILE" 2>/dev/null || true
     done
 fi
 
@@ -370,6 +374,10 @@ SC0710_HOLDER_NODES="$nodes_joined" awk '
         print "  PID " pid " (" comm "): " tgt
     }
 ' | sort -u
+# A refused unload must leave a working card, not a loaded, unbound driver.
+for bdf in "${bdfs[@]}"; do
+    printf '%s\n' "$bdf" 2>/dev/null > "${DRV_DIR}/bind" || echo "Could not rebind ${bdf}"
+done
 exit 1
 """
 
@@ -478,7 +486,10 @@ def current_hdr_mode(card=None, deliver=None, cards=None):
     bgr = param_int("hdr_bgr24")
     remembered, rem_prefer = load_hdr_ui_choice()
 
-    if hw_raw == -1 and hw == 0 and sw == 0 and bgr == 0:
+    # 4K Pro card default with P010 selected: the driver passes P010 through
+    # whatever sw_tonemap / hdr_bgr24 say (both default to 1), so this is not
+    # software tonemap.
+    if hw_raw == -1 and hw == 0:
         target = [card] if card is not None else (
             detect_cards() if cards is None else cards)
         if target and all(c["subsys"] in HW_TONEMAP_DEFAULT_ON for c in target):

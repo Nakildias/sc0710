@@ -50,7 +50,7 @@ echo -e "Date:   $(date)"
 # --- Runtime state ---
 section "Kernel module"
 
-if lsmod 2>/dev/null | grep -q "^${DRV_NAME}[[:space:]]"; then
+if grep -q "^${DRV_NAME} " /proc/modules; then
     refs=$(awk -v m="$DRV_NAME" '$1 == m {print $3}' /proc/modules 2>/dev/null || echo "?")
     trace_found "Module is loaded in kernel" "Reference count: ${refs}"
 else

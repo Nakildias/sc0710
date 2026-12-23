@@ -287,7 +287,7 @@ def live_status_text():
     bgr = params.get("hdr_bgr24")
     if hw in (1, 2):
         parts.append("mode: hardware tonemap (MCU)")
-    elif hw == -1:
+    elif hw == -1 and any(c["subdev"] == 0x0012 for c in detect_cards()):
         parts.append("mode: card default (4K Pro: smart P010=off / 8-bit=on; MK.2: off)")
     elif sw == 1:
         parts.append("mode: software tonemap (CPU)")

@@ -141,11 +141,14 @@ void sc0710_program_pipeline_regs(struct sc0710_dev *dev)
 		sc_write(dev, 0, BAR0_00D8, 0x438);
 
 	sc_write(dev, 0, BAR0_00D0, d0);
-	/* RMW bit 11 (0x800) instead of unconditionally zeroing 0xCC,
-	 * preserving any other bits. */
-	sc_clr(dev, 0, 0xCC, 0x00000800);
-	if (dev->board != SC0710_BOARD_ELGATEO_4KP)
+	/* 4K Pro: clear only bit 11 (0x800) of 0xCC and preserve the rest. The
+	 * other boards are only known to work with the whole register zeroed. */
+	if (dev->board == SC0710_BOARD_ELGATEO_4KP) {
+		sc_clr(dev, 0, 0xCC, 0x00000800);
+	} else {
+		sc_write(dev, 0, 0xCC, 0x00000000);
 		sc_write(dev, 0, BAR0_00DC, 0x00000000);
+	}
 	sc_write(dev, 0, BAR0_00D0, pulse);
 	sc_write(dev, 0, BAR0_00D0, d0);
 

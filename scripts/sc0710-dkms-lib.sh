@@ -16,7 +16,7 @@ sc0710_version_to_dkms() {
 sc0710_dkms_cleanup() {
     local ver_item drv="${SC0710_DRV_NAME}"
 
-    if lsmod | grep -q "^${drv} "; then
+    if grep -q "^${drv} " /proc/modules; then
         rmmod "$drv" 2>/dev/null || true
     fi
 
