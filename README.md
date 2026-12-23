@@ -213,7 +213,7 @@ On a machine with both drivers, use `sc0710-cli` / `mz0380-cli` directly.
 |---------|-------|-------------|
 | `--status` | `-s` | Module state, card info, signal format, ECP5 status, DKMS or build service status |
 | `--load` | `-l` | Load the module and verify ECP5 programming when required |
-| `--unload` | `-u` | Unload the module (stops PipeWire consumers if the module is busy) |
+| `--unload` | `-u` | Unload the module (PCI unbind; PipeWire keeps running). If an app still holds the card, it is listed and the card stays usable |
 | `--restart` | | Full reload. On ECP5 cards, runs firmware programming with retries |
 | `--debug` | `-d` | Toggle verbose `dmesg` logging |
 | `--image-toggle` | `-it` | Toggle No Signal images vs colorbars |
@@ -262,9 +262,12 @@ The 4K60 Pro MK.2 and 4K Pro offer two capture formats, and the 4K Pro a third. 
   YUYV, so it is opt-in. Reported as **full-range sRGB** for SDR, or **BT.2020 / PQ** when
   HDMI is HDR and host tonemap is off.
 * **`P010`** (4K Pro only) — **10-bit 4:2:0**, 3 bytes/pixel (16-bit words, 10 bits
-  MSB-aligned; Y plane then interleaved CbCr). The format for HDR capture: with
-  `hw_tonemap=0` it carries the source's PQ signal, tagged BT.2020 / SMPTE 2084 / limited
-  range. Never host-tonemapped. Progressive sources only.
+  MSB-aligned; Y plane then interleaved CbCr). The format for HDR capture: with the
+  default `hw_tonemap=-1` (or `0`) it carries the source's PQ signal, tagged BT.2020 /
+  SMPTE 2084 / limited range. Never host-tonemapped. Progressive sources only.
+  At high pixel rates (4K60, 1440p120/144) the card sends it bit-packed over PCIe, which
+  saves 37.5 % bandwidth; apps still get plain `P010`. `p010_packed` controls this
+  (`0` never, `1` always, `2` auto, the default) from the next stream start.
 
 ```bash
 v4l2-ctl -d /dev/video0 --list-formats                     # YUYV + BGR3 (+ P010 on the 4K Pro)
@@ -276,7 +279,6 @@ ffmpeg's V4L2 input does not know `P010` yet (it falls back to YUYV without sayi
 ffmpeg-based apps cannot open it directly. `v4l2-ctl` can feed mpv through a pipe:
 
 ```bash
-echo 0 | sudo tee /sys/module/sc0710/parameters/hw_tonemap /sys/module/sc0710/parameters/sw_tonemap
 v4l2-ctl -d /dev/video0 --set-fmt-video=pixelformat=P010 --stream-mmap=4 --stream-to=- | \
   mpv - --demuxer=rawvideo --demuxer-rawvideo-w=3840 --demuxer-rawvideo-h=2160 \
     --demuxer-rawvideo-mp-format=p010 --demuxer-rawvideo-fps=60 --untimed \
@@ -299,9 +301,10 @@ on this path: a QHD source should be the only active input of the card.
 
 Both cards have an onboard HDR→SDR tonemap in the MCU, switched by `hw_tonemap`
 (`0` off, `1` auto while HDMI is HDR-PQ, `2` force, `-1` card default). The **4K Pro** powers
-up with it enabled, so its default is auto: frames are already SDR, tagged as such, and the
-host tonemap stays off them. Set `hw_tonemap=0` to capture the PQ signal itself. The **MK.2**
-default is off.
+up with it enabled, and its default depends on the capture format: auto for `YUYV` / `BGR24`
+(frames are already SDR, tagged as such, and the host tonemap stays off them), off for `P010`
+(untouched HDR10). Set `hw_tonemap=0` to get the PQ signal in the 8-bit formats too. The
+**MK.2** default is off.
 
 With the onboard tonemap off, HDR mode can also auto-select the format while idle:
 
@@ -417,7 +420,7 @@ sudo sh -c 'echo 1 > /proc/sys/vm/compact_memory'
 | Problem | What to try |
 |---------|-------------|
 | **4K Pro or Cam Link Pro: no `/dev/video*` after cold boot** | `sudo dmesg \| grep sc0710` for the probe error; if firmware is missing run `extract-firmware.sh`, then `sudo sc0710-cli --restart` |
-| **Module won't unload** (app in use) | `sc0710-cli --unload` stops PipeWire first; close OBS/etc. |
+| **Module won't unload** (app in use) | `sc0710-cli --unload` lists the processes still holding the card; close them (OBS/etc.) and retry |
 | **CachyOS EAC kernel** (`…-cachyos-eac`): "headers missing", module won't load | Not supported: this kernel only loads modules signed by CachyOS. Boot the regular `linux-cachyos` kernel to use the card ([CachyOS wiki](https://wiki.cachyos.org/configuration/easy_anti_cheat/)) |
 | **Atomic: module not built after kernel update** | `sudo sc0710-cli --rebuild` or check `journalctl -u sc0710-build.service -b` |
 | **Driver still present after `--remove`** | Run `sudo sc0710-cli --remove` again, then the [removal check script](#verify-complete-removal) |
@@ -429,7 +432,7 @@ For GitHub issues, attach output from `sc0710-cli --dump`.
 
 * **CachyOS Easy Anti-Cheat kernel** (`linux-cachyos-eac`) — not supported and cannot be: it only loads modules signed by CachyOS, so DKMS/self-built drivers never load on it. Boot the regular kernel to capture; the installer and `sc0710-cli` explain this when they detect the EAC kernel
 * **4K60 DMA tearing** — horizontal tears or frame shifts at 4K60 (~995 MB/s) under heavy load; **under active investigation**
-* **10-bit formats** — `P010` on the 4K Pro only (untested on the MK.2); the bit-packed 10-bit mode the Windows driver uses to save bandwidth and 4:2:2 `P210` are not implemented
+* **10-bit formats** — `P010` on the 4K Pro only (untested on the MK.2); 4:2:2 `P210` is not implemented
 * **Cam Link Pro source modes**: 3840x2160 and 1920x1080 sources are tested (4K30 and 1080p60, live together); other resolutions and HDR metadata are not handled yet.
 * **Cam Link Pro EDID control**: per-input EDID routing is not mapped yet, so the Cam Link Pro nodes do not expose the EDID controls available on the 4K60 Pro MK.2 and 4K Pro.
 

@@ -203,7 +203,7 @@ done
 
 LOADED=false
 for attempt in 1 2 3; do
-    if lsmod | grep -q "^${DRV_NAME}[[:space:]]"; then
+    if grep -q "^${DRV_NAME} " /proc/modules; then
         LOADED=true
         break
     fi

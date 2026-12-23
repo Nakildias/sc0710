@@ -344,15 +344,30 @@ sc0710_stop_media_consumers() {
     return 1
 }
 
+# Read /proc/modules directly: under pipefail (installer, build-and-load.sh)
+# "lsmod | grep -q" fails on a match, because grep exits first and lsmod dies
+# of SIGPIPE, so a loaded driver would look unloaded.
 sc0710_driver_loaded() {
-    lsmod | grep -q "^${SC0710_DRV_NAME}[[:space:]]"
+    grep -q "^${SC0710_DRV_NAME:-sc0710} " /proc/modules
+}
+
+# Give devices back to the driver after an unload that did not go through, so
+# a refused unload leaves a working card instead of a loaded, unbound driver.
+sc0710_rebind_devices() {
+    local drv="${SC0710_DRV_NAME:-sc0710}" bdf
+    for bdf in "$@"; do
+        sc0710_fw_log "Rebinding ${drv} to PCI device ${bdf} (its /dev/videoN number may change)..."
+        printf '%s\n' "$bdf" 2>/dev/null > "/sys/bus/pci/drivers/${drv}/bind" || \
+            sc0710_fw_log "WARNING: Could not rebind ${bdf}; close the apps above and run: sc0710-cli --restart"
+    done
 }
 
 # Zero-disruption driver unload:
 #   1. Snapshot bound video/ALSA nodes so holder diagnostics catch "(deleted)" fds.
 #   2. Unbind every PCI device bound to /sys/bus/pci/drivers/${drv}.
 #   3. Poll /sys/module/${drv}/refcnt every 50ms (up to 3s) until it reaches 0.
-#   4. Run rmmod ${drv}; on timeout/failure print exact /proc/*/fd holders and return 1.
+#   4. Run rmmod ${drv}; on timeout/failure print exact /proc/*/fd holders, rebind
+#      the devices and return 1.
 # Leaves PipeWire, WirePlumber, active audio routing, and other cards untouched.
 sc0710_unload_driver_clean() {
     local drv="${SC0710_DRV_NAME:-sc0710}"
@@ -418,6 +433,7 @@ sc0710_unload_driver_clean() {
     if ! sc0710_print_device_holders "${nodes[@]}"; then
         sc0710_fw_log "  (no open /dev/video* or /dev/snd/* fd matched; check lsmod / kernel refs)"
     fi
+    sc0710_rebind_devices "${bdfs[@]}"
     return 1
 }
 

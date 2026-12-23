@@ -67,7 +67,7 @@ fi
 if ! declare -F sc0710_dkms_cleanup >/dev/null; then
     sc0710_dkms_cleanup() {
         local ver_item drv="${SC0710_DRV_NAME:-sc0710}"
-        lsmod | grep -q "^${drv} " && rmmod "$drv" 2>/dev/null || true
+        grep -q "^${drv} " /proc/modules && rmmod "$drv" 2>/dev/null || true
         for ver_item in $(dkms status 2>/dev/null | awk -F'[:,]' "/^${drv}/ {print \$1}" | tr -d ' '); do
             dkms remove "$ver_item" --all >/dev/null 2>&1 || \
                 rm -rf "/var/lib/dkms/$(echo "$ver_item" | tr ',' '/')" 2>/dev/null
@@ -306,7 +306,9 @@ confirm() {
 # Unload $DRV_NAME without stopping PipeWire, fuser -k, or rmmod -f.
 # Delegates to sc0710_unload_driver_clean when sourced; otherwise performs
 # the same PCI unbind -> poll refcnt==0 -> rmmod sequence inline.
-# Returns 0 on success, 1 if still loaded.
+# Returns 0 on success, 1 if still loaded (the card is then bound again).
+# Loaded-checks read /proc/modules: with pipefail set, "lsmod | grep -q" fails
+# on a match (lsmod dies of SIGPIPE) and a loaded module looks unloaded.
 try_unload_module() {
     local drv_dir="/sys/bus/pci/drivers/${DRV_NAME}"
     local unbind_file="${drv_dir}/unbind"
@@ -314,7 +316,7 @@ try_unload_module() {
     local -a bdfs=() nodes=()
     local bdf refcnt="" i unbind_err=0 n dev
 
-    lsmod | grep -q "^${DRV_NAME} " || return 0
+    grep -q "^${DRV_NAME} " /proc/modules || return 0
 
     if declare -F sc0710_unload_driver_clean >/dev/null 2>&1; then
         SC0710_DRV_NAME="$DRV_NAME" sc0710_unload_driver_clean
@@ -359,7 +361,7 @@ try_unload_module() {
     fi
 
     for ((i = 0; i <= 60; i++)); do
-        lsmod | grep -q "^${DRV_NAME} " || {
+        grep -q "^${DRV_NAME} " /proc/modules || {
             msg2 "Module unloaded."
             log "Module unloaded cleanly via PCI unbind"
             return 0
@@ -391,7 +393,7 @@ try_unload_module() {
         fi
     fi
 
-    lsmod | grep -q "^${DRV_NAME} " || return 0
+    grep -q "^${DRV_NAME} " /proc/modules || return 0
 
     error "Could not unload ${DRV_NAME} cleanly (refcnt=${refcnt:-unknown}, unbind_err=${unbind_err})."
     log "Failed to unload ${DRV_NAME} cleanly (refcnt=${refcnt:-unknown}, unbind_err=${unbind_err})"
@@ -399,6 +401,10 @@ try_unload_module() {
         echo "  Processes still holding ${DRV_NAME} device node(s):"
         lsof "${nodes[@]}" 2>/dev/null | grep -v "^COMMAND" | sed 's/^/  /' || true
     fi
+    # A refused unload must leave a working card, not a loaded, unbound driver.
+    for bdf in "${bdfs[@]}"; do
+        printf '%s\n' "$bdf" 2>/dev/null > "${drv_dir}/bind" || warning "Could not rebind ${bdf} to ${DRV_NAME}"
+    done
     return 1
 }
 
@@ -955,7 +961,7 @@ fi
 # --- End of the per-distro dependency step; the rest is shared ---
 
 # --- 4. Unload existing module if loaded ---
-if lsmod | grep -q "^${DRV_NAME} "; then
+if grep -q "^${DRV_NAME} " /proc/modules; then
     warning "Module $DRV_NAME is currently loaded."
     if ! try_unload_module; then
         die "A reboot may be required. Alternatively, close all applications and try again."
@@ -970,7 +976,7 @@ msg "Setting up driver source..."
 if [[ -f "$SRC_DIR/Makefile" ]]; then
     if [[ "$FORCE_INSTALL" == "true" ]] || confirm "Previous installation found. Replace it?" "Y"; then
         # If the module is currently loaded, try to unload it first
-        if lsmod | grep -q "^${DRV_NAME} "; then
+        if grep -q "^${DRV_NAME} " /proc/modules; then
             msg2 "Unloading existing module..."
             rmmod "$DRV_NAME" 2>/dev/null || true
         fi
@@ -1205,7 +1211,7 @@ load_dep() {
     local mod="$1"
     local modname="${mod//-/_}"
 
-    if ! lsmod | grep -q "^${modname}"; then
+    if ! grep -q "^${modname}" /proc/modules; then
         local err
         err=$(modprobe "$mod" 2>&1)
         if [[ $? -ne 0 ]]; then
@@ -1280,7 +1286,7 @@ elif ! DRIVER_ERR=$(insmod "$SRC_DIR/build/${DRV_NAME}.ko" 2>&1); then
     fi
 fi
 
-if [[ -n "${DRIVER_ERR:-}" ]] && ! lsmod | grep -q "^${DRV_NAME}[[:space:]]"; then
+if [[ -n "${DRIVER_ERR:-}" ]] && ! grep -q "^${DRV_NAME} " /proc/modules; then
     echo ""
     error "Failed to load $DRV_NAME module."
     echo -e "  ${YELLOW}Error: ${DRIVER_ERR}${NC}"
@@ -1364,7 +1370,7 @@ esac
 command -v dkms >/dev/null 2>&1 || { error "DKMS is not installed."; exit 1; }
 check_kernel_consistency
 
-if lsmod | grep -q "^${DRV_NAME} "; then
+if grep -q "^${DRV_NAME} " /proc/modules; then
     warning "Module $DRV_NAME is currently loaded."
     if ! try_unload_module; then
         die "Cannot proceed while module is in use. Close the listed application(s) or reboot and try again."

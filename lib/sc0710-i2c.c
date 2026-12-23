@@ -2686,9 +2686,11 @@ int sc0710_i2c_apply_color_deep(struct sc0710_dev *dev)
 	return 0;
 }
 
-/* Read actual MCU 0x32:0x11 state and write want_hw when unknown or mismatched
- * (4K Pro powers up with 0x11=1, so cold-boot hw_tonemap=0 must write 0).
- * Caller holds signalMutex. */
+/* Bring MCU 0x32:0x11 to want_hw at probe. The 4K Pro powers up with 0x11=1,
+ * so its actual state is read back and written only when it differs. Reading
+ * 0x11 back is unverified on the MK.2, so that board is always written: a
+ * wrong 0 would leave a tonemap from a prior session on. Caller holds
+ * signalMutex. */
 static void __sc0710_i2c_sync_hw_tonemap_init_locked(struct sc0710_dev *dev)
 {
 	u8 reg = 0x11;
@@ -2700,12 +2702,14 @@ static void __sc0710_i2c_sync_hw_tonemap_init_locked(struct sc0710_dev *dev)
 		return;
 
 	dev->hdr_pipe_hw_tonemap = 0xff;
-	ret = __sc0710_i2c_writeread(dev, I2C_DEV__ARM_MCU, &reg, 1, &cur, 1);
-	if (ret == 0)
-		dev->hdr_pipe_hw_tonemap = cur ? 1 : 0;
-	else
-		printk(KERN_WARNING "%s: hw_tonemap init read of MCU 0x11 failed (%d)\n",
-		       dev->name, ret);
+	if (dev->board == SC0710_BOARD_ELGATEO_4KP) {
+		ret = __sc0710_i2c_writeread(dev, I2C_DEV__ARM_MCU, &reg, 1, &cur, 1);
+		if (ret == 0)
+			dev->hdr_pipe_hw_tonemap = cur ? 1 : 0;
+		else
+			printk(KERN_WARNING "%s: hw_tonemap init read of MCU 0x11 failed (%d)\n",
+			       dev->name, ret);
+	}
 
 	want_hw = sc0710_want_hw_tonemap_for_fmt(dev, READ_ONCE(dev->pixfmt)) ? 1 : 0;
 	if (dev->hdr_pipe_hw_tonemap != want_hw) {
